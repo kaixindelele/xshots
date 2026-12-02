@@ -576,11 +576,89 @@
     return output.toDataURL('image/webp', 0.96);
   }
 
+  function lowestCommonAncestor(nodes, limit) {
+    let ancestor = nodes[0]?.parentElement;
+    while (ancestor && ancestor !== limit) {
+      if (nodes.every(node => ancestor.contains(node))) return ancestor;
+      ancestor = ancestor.parentElement;
+    }
+    return limit;
+  }
+
+  function stackMultiPhotos(doc, clone, resources) {
+    const entryById = new Map(resources.entries.map(entry => [entry.id, entry]));
+    const groups = new Map();
+    for (const photo of clone.querySelectorAll('[data-testid="tweetPhoto"]')) {
+      const scope = photo.closest('[data-testid="quoteTweet"]') || clone;
+      if (!groups.has(scope)) groups.set(scope, []);
+      groups.get(scope).push(photo);
+    }
+    for (const [scope, photos] of groups) {
+      if (photos.length < 2) continue;
+      if (photos.some(photo => photo.querySelector('video, [data-xs-video]'))) continue;
+      const items = photos.map(photo => {
+        const img = photo.querySelector('img[data-xs-asset]') || photo.querySelector('img');
+        const entry = img?.dataset?.xsAsset ? entryById.get(img.dataset.xsAsset) : null;
+        const src = (entry?.src && resources.assets.get(entry.src)) || (img ? imageSource(img) : '');
+        return src ? { src, alt: img?.alt || '' } : null;
+      }).filter(Boolean);
+      if (items.length < 2) continue;
+      let gallery = lowestCommonAncestor(photos, scope);
+      while (gallery && gallery !== scope && gallery.parentElement && gallery.parentElement !== scope) {
+        const parent = gallery.parentElement;
+        if (parent.querySelector('[data-testid="tweetText"], [data-testid="User-Name"], [role="group"], time')) break;
+        if (scope === clone && parent.querySelector('[data-testid="quoteTweet"]')) break;
+        if (parent.querySelectorAll('[data-testid="tweetPhoto"]').length !== photos.length) break;
+        gallery = parent;
+      }
+      if (!gallery || gallery === scope) continue;
+      const stack = doc.createElement('div');
+      stack.dataset.xsPhotoStack = '';
+      stack.style.cssText = 'display:flex;flex-direction:column;gap:10px;width:100%;margin:0;padding:0;';
+      for (const item of items) {
+        const frame = doc.createElement('div');
+        frame.style.cssText = 'width:100%;border-radius:12px;overflow:hidden;border:1px solid rgba(128,128,128,0.16);background:transparent;';
+        const img = doc.createElement('img');
+        img.src = item.src;
+        if (item.alt) img.alt = item.alt;
+        img.loading = 'eager';
+        img.style.cssText = 'display:block;width:100%;height:auto;max-width:100%;object-fit:contain;';
+        frame.append(img);
+        stack.append(frame);
+      }
+      gallery.replaceChildren(stack);
+      for (const [key, value] of Object.entries({
+        position: 'relative',
+        display: 'block',
+        width: '100%',
+        height: 'auto',
+        'min-height': '0',
+        'max-height': 'none',
+        'padding-bottom': '0',
+        'aspect-ratio': 'auto',
+        overflow: 'visible',
+        'border-radius': '0',
+        border: '0'
+      })) {
+        gallery.style.setProperty(key, value, 'important');
+      }
+    }
+  }
+
   async function renderArticle(article, settings, forcedScale) {
     if (!article.isConnected) throw new Error('帖子已移出页面，请滚动回这条帖子后重试。');
     const width = Math.ceil(article.getBoundingClientRect().width);
-    const height = Math.ceil(article.getBoundingClientRect().height);
+    let height = Math.ceil(article.getBoundingClientRect().height);
     if (width < 100 || height < 30) throw new Error('帖子还未显示完整，请加载后重试。');
+    const photoImgs = [...article.querySelectorAll('[data-testid="tweetPhoto"] img')];
+    if (photoImgs.length >= 2) {
+      const contentWidth = Math.max(200, width - 44);
+      const extraHeight = photoImgs.reduce((sum, img) => {
+        const ratio = img.naturalWidth && img.naturalHeight ? img.naturalHeight / img.naturalWidth : 0.75;
+        return sum + Math.round(contentWidth * ratio) + 10;
+      }, 0);
+      height = Math.max(height, height + extraHeight);
+    }
     const padding = settings.background === 'plain' ? 0 : FRAME_PADDING;
     const scale = forcedScale || captureScale(width + padding * 2, height + padding * 2 + 48, settings.scale);
     const background = effectiveBackground(article);
@@ -691,6 +769,7 @@
             }
           }
         }));
+        stackMultiPhotos(doc, clone, resources);
         clone.querySelectorAll('[data-xs-export], [data-xs-select], [data-testid="caret"], [data-testid="videoControls"], [data-testid="videoPlayerControls"], button[aria-label*="Grok"], [role="button"][aria-label*="Grok"]').forEach(node => node.remove());
         clone.querySelectorAll('[data-xs-toolbar]').forEach(node => delete node.dataset.xsToolbar);
         if (!settings.showMetrics) {
