@@ -14,6 +14,17 @@
   let selectionSeq = 0;
   let fallbackSeq = 0;
   const selectedPosts = new Map();
+  const assetCache = new Map();
+  const MAX_ASSET_CACHE = 80;
+
+  function cacheAsset(url, dataUrl) {
+    if (!url || !dataUrl || url.startsWith('data:')) return;
+    if (assetCache.has(url)) assetCache.delete(url);
+    assetCache.set(url, dataUrl);
+    if (assetCache.size > MAX_ASSET_CACHE) {
+      assetCache.delete(assetCache.keys().next().value);
+    }
+  }
 
   function getArticleKey(article) {
     if (article._xsKey) return article._xsKey;
@@ -452,6 +463,18 @@
       assetKinds.set(src, '头像');
       avatars.push({ id, src, width: img.clientWidth, height: img.clientHeight, radius, fit: 'cover', objectPosition: '50% 50%' });
     }
+    const multiPhotoNodes = new Set();
+    const photoGroups = new Map();
+    for (const photo of article.querySelectorAll('[data-testid="tweetPhoto"]')) {
+      const scope = photo.closest('[data-testid="quoteTweet"]') || article;
+      if (!photoGroups.has(scope)) photoGroups.set(scope, []);
+      photoGroups.get(scope).push(photo);
+    }
+    for (const photos of photoGroups.values()) {
+      if (photos.length >= 2 && !photos.some(p => p.querySelector('video'))) {
+        photos.forEach(p => { const img = p.querySelector('img'); if (img) multiPhotoNodes.add(img); });
+      }
+    }
     for (let index = 0; index < nodes.length; index++) {
       const node = nodes[index];
       if (node.closest('[data-xs-export], [data-xs-select]')) continue;
@@ -466,6 +489,7 @@
         entry.objectPosition = computed.objectPosition;
         entry.width = node.clientWidth || Math.round(rect.width);
         entry.height = node.clientHeight || Math.round(rect.height);
+        if (multiPhotoNodes.has(node)) entry.skipFit = true;
         if (entry.src) {
           assets.set(entry.src, null);
           imageNodes.set(entry.src, node);
@@ -523,13 +547,15 @@
       while (queue.length && !failure) {
         const url = queue.shift();
         if (/^data:image\/(?:png|jpeg|jpg|gif|webp|avif|svg\+xml)[;,]/i.test(url)) { assets.set(url, url); continue; }
+        if (assetCache.has(url)) { assets.set(url, assetCache.get(url)); continue; }
         const img = imageNodes.get(url);
         // Prefer reading already-decoded pixels from the page when origin-clean;
         // fall back to background fetch for cross-origin assets or SVGs.
         const local = !/\.svg(?:$|\?)/i.test(url) ? readableImage(img) : null;
-        if (local) { assets.set(url, local); continue; }
+        if (local) { cacheAsset(url, local); assets.set(url, local); continue; }
         try {
           const response = await message({ type: 'XS_FETCH_IMAGE', url });
+          cacheAsset(url, response.dataUrl);
           assets.set(url, response.dataUrl);
         } catch (error) {
           // A displayed, origin-clean image can still be copied when the CDN
@@ -703,14 +729,18 @@
             node.removeAttribute('srcset');
             node.removeAttribute('crossorigin');
             node.loading = 'eager';
-            node.src = await fittedImage(resources.assets.get(entry.src), entry, scale);
-            if (entry.width && entry.height) {
-              node.style.setProperty('width', `${entry.width}px`, 'important');
-              node.style.setProperty('height', `${entry.height}px`, 'important');
-              node.style.setProperty('max-width', '100%', 'important');
-              node.style.setProperty('min-width', '0', 'important');
-              node.style.setProperty('flex-shrink', '0', 'important');
-              node.style.setProperty('object-fit', 'fill', 'important');
+            if (entry.skipFit) {
+              node.src = resources.assets.get(entry.src);
+            } else {
+              node.src = await fittedImage(resources.assets.get(entry.src), entry, scale);
+              if (entry.width && entry.height) {
+                node.style.setProperty('width', `${entry.width}px`, 'important');
+                node.style.setProperty('height', `${entry.height}px`, 'important');
+                node.style.setProperty('max-width', '100%', 'important');
+                node.style.setProperty('min-width', '0', 'important');
+                node.style.setProperty('flex-shrink', '0', 'important');
+                node.style.setProperty('object-fit', 'fill', 'important');
+              }
             }
           }
           if (entry.background) {
@@ -945,6 +975,14 @@
   }
 
   async function copyPngToClipboard(blob) {
+    if (document.hasFocus() && navigator.clipboard?.write && typeof ClipboardItem === 'function') {
+      try {
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+        return;
+      } catch {
+        // Fall back to offscreen writer when page focus or user activation is unavailable.
+      }
+    }
     const dataUrl = await new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(reader.result);
@@ -1065,6 +1103,29 @@
       const post = entries.map(entry => entry.post).find(Boolean);
       if (!post) throw new Error('暂时无法识别帖子来源，请打开帖子详情后重试。');
       toast(`正在合并生成 ${entries.length} 条帖子截图…`, false, 60000);
+      // Warm assetCache concurrently across all selected posts before sequential rendering.
+      const prefetchUrls = new Set();
+      for (const entry of entries) {
+        const root = entry.article?.isConnected ? entry.article : entry.snapshot;
+        root?.querySelectorAll('img').forEach(img => {
+          const url = imageSource(img);
+          if (url && /^https:\/\/(?:pbs|abs)\.twimg\.com\//i.test(url) && !assetCache.has(url)) {
+            prefetchUrls.add(url);
+          }
+        });
+      }
+      if (prefetchUrls.size) {
+        const prefetchQueue = [...prefetchUrls];
+        await Promise.all(Array.from({ length: Math.min(6, prefetchQueue.length) }, async () => {
+          while (prefetchQueue.length) {
+            const url = prefetchQueue.shift();
+            try {
+              const res = await message({ type: 'XS_FETCH_IMAGE', url });
+              cacheAsset(url, res.dataUrl);
+            } catch { /* Handled with detailed reporting during collectAssets. */ }
+          }
+        }));
+      }
       const captures = [];
       for (const entry of entries) {
         if (entry.article?.isConnected) {
