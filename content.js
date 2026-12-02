@@ -15,6 +15,7 @@
   let fallbackSeq = 0;
   const selectedPosts = new Map();
   const assetCache = new Map();
+  const inFlightAssets = new Map();
   const MAX_ASSET_CACHE = 80;
 
   function cacheAsset(url, dataUrl) {
@@ -24,6 +25,52 @@
     if (assetCache.size > MAX_ASSET_CACHE) {
       assetCache.delete(assetCache.keys().next().value);
     }
+  }
+
+  function isSameOriginReadable(url, img) {
+    if (!url) return false;
+    if (url.startsWith('blob:') || url.startsWith('data:')) return true;
+    if (img?.crossOrigin) return true;
+    try {
+      return new URL(url, location.href).origin === location.origin;
+    } catch {
+      return false;
+    }
+  }
+
+  function fetchRemoteAsset(url) {
+    if (assetCache.has(url)) return Promise.resolve(assetCache.get(url));
+    if (inFlightAssets.has(url)) return inFlightAssets.get(url);
+    const pending = message({ type: 'XS_FETCH_IMAGE', url })
+      .then(res => {
+        cacheAsset(url, res.dataUrl);
+        return res.dataUrl;
+      })
+      .finally(() => { inFlightAssets.delete(url); });
+    inFlightAssets.set(url, pending);
+    return pending;
+  }
+
+  function prefetchArticleImages(article) {
+    if (!article?.isConnected) return;
+    const urls = [];
+    article.querySelectorAll('img').forEach(img => {
+      if (img.closest('[data-xs-export], [data-xs-select]')) return;
+      if (!img.getClientRects().length) return;
+      const url = imageSource(img);
+      if (url && /^https:\/\/(?:pbs|abs)\.twimg\.com\//i.test(url) &&
+          !assetCache.has(url) && !inFlightAssets.has(url)) {
+        urls.push(url);
+      }
+    });
+    if (!urls.length) return;
+    const queue = urls.slice(0, 12);
+    void Promise.all(Array.from({ length: Math.min(4, queue.length) }, async () => {
+      while (queue.length) {
+        const url = queue.shift();
+        await fetchRemoteAsset(url).catch(() => {});
+      }
+    }));
   }
 
   function getArticleKey(article) {
@@ -187,6 +234,7 @@
       };
       selectedPosts.set(key, entry);
       captureLightweightSnapshot(article, entry);
+      prefetchArticleImages(article);
     }
     syncSelectionUI();
   }
@@ -357,6 +405,7 @@
         for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
           button.addEventListener(type, stopCardEvent);
         }
+        button.addEventListener('pointerenter', () => prefetchArticleImages(article), { passive: true });
         button.addEventListener('click', event => {
           event.preventDefault();
           event.stopPropagation();
@@ -475,6 +524,8 @@
         photos.forEach(p => { const img = p.querySelector('img'); if (img) multiPhotoNodes.add(img); });
       }
     }
+    const pendingAssetMarks = [];
+    const pendingVideoMarkers = [];
     for (let index = 0; index < nodes.length; index++) {
       const node = nodes[index];
       if (node.closest('[data-xs-export], [data-xs-select]')) continue;
@@ -510,15 +561,11 @@
         entry.video = true;
         entry.width = node.clientWidth;
         entry.height = node.clientHeight;
-                entry.videoStyle = [...computed].map(key => `${key}:${computed.getPropertyValue(key)};`).join('');
+        entry.videoStyle = [...computed].map(key => `${key}:${computed.getPropertyValue(key)};`).join('');
         entry.fit = computed.objectFit || 'contain';
         entry.objectPosition = computed.objectPosition || '50% 50%';
         // html2canvas replaces videos with canvases without preserving attributes.
-        const marker = document.createElement('span');
-        marker.dataset.xsVideo = entry.id;
-        marker.style.setProperty('display', 'none', 'important');
-        node.before(marker);
-        cleanup.push(() => marker.remove());
+        pendingVideoMarkers.push([node, entry.id]);
         if (node.readyState >= 2 && node.videoWidth) {
           try {
             const canvas = document.createElement('canvas');
@@ -536,10 +583,21 @@
         }
       }
       if (entry.src || entry.background || entry.video) {
-        node.dataset.xsAsset = entry.id;
-        cleanup.push(() => { if (node.dataset.xsAsset === entry.id) delete node.dataset.xsAsset; });
+        pendingAssetMarks.push([node, entry.id]);
         entries.push(entry);
       }
+    }
+    // Apply DOM attribute mutations in one batch after style/rect reads to prevent forced reflows.
+    for (const [node, id] of pendingVideoMarkers) {
+      const marker = document.createElement('span');
+      marker.dataset.xsVideo = id;
+      marker.style.setProperty('display', 'none', 'important');
+      node.before(marker);
+      cleanup.push(() => marker.remove());
+    }
+    for (const [node, id] of pendingAssetMarks) {
+      node.dataset.xsAsset = id;
+      cleanup.push(() => { if (node.dataset.xsAsset === id) delete node.dataset.xsAsset; });
     }
     const queue = [...assets.keys()];
     let failure;
@@ -549,14 +607,13 @@
         if (/^data:image\/(?:png|jpeg|jpg|gif|webp|avif|svg\+xml)[;,]/i.test(url)) { assets.set(url, url); continue; }
         if (assetCache.has(url)) { assets.set(url, assetCache.get(url)); continue; }
         const img = imageNodes.get(url);
-        // Prefer reading already-decoded pixels from the page when origin-clean;
-        // fall back to background fetch for cross-origin assets or SVGs.
-        const local = !/\.svg(?:$|\?)/i.test(url) ? readableImage(img) : null;
+        // Only try direct canvas pixel read for same-origin or CORS-enabled images
+        // to avoid allocating throwaway 4K canvases for cross-origin pbs.twimg.com images.
+        const local = !/\.svg(?:$|\?)/i.test(url) && isSameOriginReadable(url, img) ? readableImage(img) : null;
         if (local) { cacheAsset(url, local); assets.set(url, local); continue; }
         try {
-          const response = await message({ type: 'XS_FETCH_IMAGE', url });
-          cacheAsset(url, response.dataUrl);
-          assets.set(url, response.dataUrl);
+          const dataUrl = await fetchRemoteAsset(url);
+          assets.set(url, dataUrl);
         } catch (error) {
           // A displayed, origin-clean image can still be copied when the CDN
           // refetch fails. Do not bypass CORS or silently omit visible assets.
@@ -602,6 +659,32 @@
     return output.toDataURL('image/webp', 0.96);
   }
 
+  function estimateArticleHeight(article, width, baseHeight) {
+    if (!article) return baseHeight;
+    const photoImgs = [...article.querySelectorAll('[data-testid="tweetPhoto"] img')];
+    if (photoImgs.length < 2) return baseHeight;
+    const contentWidth = Math.max(200, width - 44);
+    const stackedHeight = photoImgs.reduce((sum, img) => {
+      const ratio = img.naturalWidth && img.naturalHeight ? img.naturalHeight / img.naturalWidth : 0.75;
+      return sum + Math.round(contentWidth * ratio) + 10;
+    }, 0);
+    return Math.max(baseHeight, baseHeight + stackedHeight);
+  }
+
+  async function decodePhotoSource(dataUrl) {
+    if (!/^data:image\/svg\+xml/i.test(dataUrl) && typeof createImageBitmap === 'function') {
+      try {
+        const blob = await (await fetch(dataUrl)).blob();
+        const bitmap = await createImageBitmap(blob);
+        return { drawable: bitmap, width: bitmap.width, height: bitmap.height, close: () => bitmap.close() };
+      } catch { /* Fall back to HTMLImageElement below. */ }
+    }
+    const img = new Image();
+    img.src = dataUrl;
+    await img.decode();
+    return { drawable: img, width: img.naturalWidth || 400, height: img.naturalHeight || 300, close: () => {} };
+  }
+
   function lowestCommonAncestor(nodes, limit) {
     let ancestor = nodes[0]?.parentElement;
     while (ancestor && ancestor !== limit) {
@@ -611,7 +694,7 @@
     return limit;
   }
 
-  function stackMultiPhotos(doc, clone, resources) {
+  function buildMultiPhotoSlots(doc, clone, resources, decodedPhotos, fallbackWidth) {
     const entryById = new Map(resources.entries.map(entry => [entry.id, entry]));
     const groups = new Map();
     for (const photo of clone.querySelectorAll('[data-testid="tweetPhoto"]')) {
@@ -619,6 +702,7 @@
       if (!groups.has(scope)) groups.set(scope, []);
       groups.get(scope).push(photo);
     }
+    const slots = [];
     for (const [scope, photos] of groups) {
       if (photos.length < 2) continue;
       if (photos.some(photo => photo.querySelector('video, [data-xs-video]'))) continue;
@@ -626,7 +710,8 @@
         const img = photo.querySelector('img[data-xs-asset]') || photo.querySelector('img');
         const entry = img?.dataset?.xsAsset ? entryById.get(img.dataset.xsAsset) : null;
         const src = (entry?.src && resources.assets.get(entry.src)) || (img ? imageSource(img) : '');
-        return src ? { src, alt: img?.alt || '' } : null;
+        const decoded = src ? decodedPhotos.get(src) : null;
+        return decoded ? { decoded } : null;
       }).filter(Boolean);
       if (items.length < 2) continue;
       let gallery = lowestCommonAncestor(photos, scope);
@@ -638,19 +723,18 @@
         gallery = parent;
       }
       if (!gallery || gallery === scope) continue;
+      const galleryWidth = Math.round(gallery.getBoundingClientRect().width) || fallbackWidth;
       const stack = doc.createElement('div');
       stack.dataset.xsPhotoStack = '';
       stack.style.cssText = 'display:flex;flex-direction:column;gap:10px;width:100%;margin:0;padding:0;';
       for (const item of items) {
-        const frame = doc.createElement('div');
-        frame.style.cssText = 'width:100%;border-radius:12px;overflow:hidden;border:1px solid rgba(128,128,128,0.16);background:transparent;';
-        const img = doc.createElement('img');
-        img.src = item.src;
-        if (item.alt) img.alt = item.alt;
-        img.loading = 'eager';
-        img.style.cssText = 'display:block;width:100%;height:auto;max-width:100%;object-fit:contain;';
-        frame.append(img);
-        stack.append(frame);
+        const slotId = `slot-${slots.length}`;
+        const slotHeight = Math.max(40, Math.round(galleryWidth * (item.decoded.height / item.decoded.width)));
+        const slotEl = doc.createElement('div');
+        slotEl.dataset.xsPhotoSlot = slotId;
+        slotEl.style.cssText = `width:100%;height:${slotHeight}px;border-radius:12px;background:transparent;box-sizing:border-box;`;
+        stack.append(slotEl);
+        slots.push({ id: slotId, decoded: item.decoded, x: 0, y: 0, w: 0, h: 0 });
       }
       gallery.replaceChildren(stack);
       for (const [key, value] of Object.entries({
@@ -669,22 +753,27 @@
         gallery.style.setProperty(key, value, 'important');
       }
     }
+    if (slots.length) {
+      const cloneRect = clone.getBoundingClientRect();
+      for (const slot of slots) {
+        const el = clone.querySelector(`[data-xs-photo-slot="${slot.id}"]`);
+        if (!el) continue;
+        const rect = el.getBoundingClientRect();
+        slot.x = rect.left - cloneRect.left;
+        slot.y = rect.top - cloneRect.top;
+        slot.w = rect.width;
+        slot.h = rect.height;
+      }
+    }
+    return slots;
   }
 
   async function renderArticle(article, settings, forcedScale) {
     if (!article.isConnected) throw new Error('帖子已移出页面，请滚动回这条帖子后重试。');
     const width = Math.ceil(article.getBoundingClientRect().width);
-    let height = Math.ceil(article.getBoundingClientRect().height);
-    if (width < 100 || height < 30) throw new Error('帖子还未显示完整，请加载后重试。');
-    const photoImgs = [...article.querySelectorAll('[data-testid="tweetPhoto"] img')];
-    if (photoImgs.length >= 2) {
-      const contentWidth = Math.max(200, width - 44);
-      const extraHeight = photoImgs.reduce((sum, img) => {
-        const ratio = img.naturalWidth && img.naturalHeight ? img.naturalHeight / img.naturalWidth : 0.75;
-        return sum + Math.round(contentWidth * ratio) + 10;
-      }, 0);
-      height = Math.max(height, height + extraHeight);
-    }
+    const baseHeight = Math.ceil(article.getBoundingClientRect().height);
+    if (width < 100 || baseHeight < 30) throw new Error('帖子还未显示完整，请加载后重试。');
+    const height = estimateArticleHeight(article, width, baseHeight);
     const padding = settings.background === 'plain' ? 0 : FRAME_PADDING;
     const scale = forcedScale || captureScale(width + padding * 2, height + padding * 2 + 48, settings.scale);
     const background = effectiveBackground(article);
@@ -698,9 +787,19 @@
       left: Math.max(parseFloat(articleStyle.paddingLeft) || 0, 22)
     };
     const cleanup = [];
+    const decodedPhotos = new Map();
     try {
     const resources = await collectAssets(article, cleanup);
     if (!article.isConnected) throw new Error('帖子已移出页面，请滚动回这条帖子后重试。');
+    // Decode multi-photo stack images directly to ImageBitmap off-DOM so html2canvas
+    // never has to parse, clone, re-decode, or paint giant full-res photos.
+    const multiPhotoSrcs = [...new Set(
+      resources.entries.filter(e => e.skipFit && e.src).map(e => resources.assets.get(e.src)).filter(Boolean)
+    )];
+    await Promise.all(multiPhotoSrcs.map(async dataUrl => {
+      decodedPhotos.set(dataUrl, await decodePhotoSource(dataUrl));
+    }));
+    let photoSlots = [];
     const canvas = await html2canvas(article, {
       backgroundColor: background,
       scale,
@@ -722,6 +821,7 @@
       },
       onclone: async (doc, clone) => {
         await Promise.all(resources.entries.map(async entry => {
+          if (entry.skipFit) return;
           const marker = entry.video ? clone.querySelector(`[data-xs-video="${entry.id}"]`) : null;
           const node = entry.video ? marker?.nextElementSibling : clone.dataset.xsAsset === entry.id ? clone : clone.querySelector(`[data-xs-asset="${entry.id}"]`);
           if (!node) return;
@@ -729,18 +829,14 @@
             node.removeAttribute('srcset');
             node.removeAttribute('crossorigin');
             node.loading = 'eager';
-            if (entry.skipFit) {
-              node.src = resources.assets.get(entry.src);
-            } else {
-              node.src = await fittedImage(resources.assets.get(entry.src), entry, scale);
-              if (entry.width && entry.height) {
-                node.style.setProperty('width', `${entry.width}px`, 'important');
-                node.style.setProperty('height', `${entry.height}px`, 'important');
-                node.style.setProperty('max-width', '100%', 'important');
-                node.style.setProperty('min-width', '0', 'important');
-                node.style.setProperty('flex-shrink', '0', 'important');
-                node.style.setProperty('object-fit', 'fill', 'important');
-              }
+            node.src = await fittedImage(resources.assets.get(entry.src), entry, scale);
+            if (entry.width && entry.height) {
+              node.style.setProperty('width', `${entry.width}px`, 'important');
+              node.style.setProperty('height', `${entry.height}px`, 'important');
+              node.style.setProperty('max-width', '100%', 'important');
+              node.style.setProperty('min-width', '0', 'important');
+              node.style.setProperty('flex-shrink', '0', 'important');
+              node.style.setProperty('object-fit', 'fill', 'important');
             }
           }
           if (entry.background) {
@@ -799,7 +895,6 @@
             }
           }
         }));
-        stackMultiPhotos(doc, clone, resources);
         clone.querySelectorAll('[data-xs-export], [data-xs-select], [data-testid="caret"], [data-testid="videoControls"], [data-testid="videoPlayerControls"], button[aria-label*="Grok"], [role="button"][aria-label*="Grok"]').forEach(node => node.remove());
         clone.querySelectorAll('[data-xs-toolbar]').forEach(node => delete node.dataset.xsToolbar);
         if (!settings.showMetrics) {
@@ -832,14 +927,45 @@
         const style = doc.createElement('style');
         style.textContent = '[data-xs-stage] * {animation:none!important;transition:none!important;caret-color:transparent!important;} [data-xs-stage] [data-testid="tweetPhoto"], [data-xs-stage] [data-testid="card.wrapper"], [data-xs-stage] [data-testid="quoteTweet"] {max-width:100%!important;overflow:hidden!important;} [data-xs-stage] [role="group"] {max-width:100%!important;box-sizing:border-box!important;}';
         doc.head.append(style);
+        // Mount placeholder slots after stage layout is active so getBoundingClientRect is exact.
+        photoSlots = buildMultiPhotoSlots(doc, clone, resources, decodedPhotos, width - articlePadding.left - articlePadding.right);
         await Promise.all([...clone.querySelectorAll('img')]
           .filter(img => imageSource(img) && img.getClientRects().length && doc.defaultView.getComputedStyle(img).visibility !== 'hidden')
           .map(img => img.decode().catch(() => {})));
       }
     });
     if (!canvas.width || !canvas.height) throw new Error('图片生成失败，请刷新后重试。');
+    // Composite full-resolution stacked photos directly onto the card canvas (1ms, zero re-encoding).
+    if (photoSlots.length) {
+      const ctx = canvas.getContext('2d');
+      const radius = 12 * scale;
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      for (const slot of photoSlots) {
+        if (slot.w <= 0 || slot.h <= 0) continue;
+        const x = slot.x * scale;
+        const y = slot.y * scale;
+        const w = slot.w * scale;
+        const h = slot.h * scale;
+        ctx.save();
+        roundedRect(ctx, x, y, w, h, radius);
+        ctx.clip();
+        ctx.drawImage(slot.decoded.drawable, x, y, w, h);
+        ctx.restore();
+        ctx.save();
+        roundedRect(ctx, x, y, w, h, radius);
+        ctx.lineWidth = Math.max(1, scale);
+        ctx.strokeStyle = 'rgba(128, 128, 128, 0.16)';
+        ctx.stroke();
+        ctx.restore();
+      }
+      ctx.restore();
+    }
     return { canvas, scale, background, color };
-    } finally { cleanup.forEach(clean => clean()); }
+    } finally {
+      decodedPhotos.forEach(item => item.close());
+      cleanup.forEach(clean => clean());
+    }
   }
 
   function roundedRect(ctx, x, y, width, height, radius) {
@@ -1096,36 +1222,17 @@
           entry.height = Math.ceil(rect.height);
         }
         maxWidth = Math.max(maxWidth, entry.width);
-        totalHeight += entry.height;
+        totalHeight += estimateArticleHeight(target, entry.width, entry.height);
       }
       const padding = settings.background === 'plain' ? 0 : FRAME_PADDING;
       const scale = captureScale(maxWidth + padding * 2, totalHeight + padding * 2 + 48, settings.scale);
       const post = entries.map(entry => entry.post).find(Boolean);
       if (!post) throw new Error('暂时无法识别帖子来源，请打开帖子详情后重试。');
       toast(`正在合并生成 ${entries.length} 条帖子截图…`, false, 60000);
-      // Warm assetCache concurrently across all selected posts before sequential rendering.
-      const prefetchUrls = new Set();
-      for (const entry of entries) {
-        const root = entry.article?.isConnected ? entry.article : entry.snapshot;
-        root?.querySelectorAll('img').forEach(img => {
-          const url = imageSource(img);
-          if (url && /^https:\/\/(?:pbs|abs)\.twimg\.com\//i.test(url) && !assetCache.has(url)) {
-            prefetchUrls.add(url);
-          }
-        });
-      }
-      if (prefetchUrls.size) {
-        const prefetchQueue = [...prefetchUrls];
-        await Promise.all(Array.from({ length: Math.min(6, prefetchQueue.length) }, async () => {
-          while (prefetchQueue.length) {
-            const url = prefetchQueue.shift();
-            try {
-              const res = await message({ type: 'XS_FETCH_IMAGE', url });
-              cacheAsset(url, res.dataUrl);
-            } catch { /* Handled with detailed reporting during collectAssets. */ }
-          }
-        }));
-      }
+      // Kick off non-blocking concurrent prefetch for any remaining selected posts.
+      entries.forEach(entry => {
+        if (entry.article?.isConnected) prefetchArticleImages(entry.article);
+      });
       const captures = [];
       for (const entry of entries) {
         if (entry.article?.isConnected) {

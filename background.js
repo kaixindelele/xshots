@@ -100,6 +100,7 @@ function withReadSlot(task) {
 }
 
 function bytesToBase64(bytes) {
+  if (typeof bytes.toBase64 === 'function') return bytes.toBase64();
   let binary = '';
   for (let i = 0; i < bytes.length; i += 0x8000) {
     binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
@@ -113,6 +114,7 @@ async function fetchImage(url) {
   try {
     const response = await fetch(url, {
       method: 'GET',
+      cache: 'force-cache',
       credentials: 'omit',
       redirect: 'error',
       referrerPolicy: 'no-referrer',
