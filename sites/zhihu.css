@@ -1,0 +1,229 @@
+/* zhshots injected UI: clean, compact icon buttons matching Xshots style & Zhihu palette. */
+
+[data-zs-toolbar] {
+  display: inline-flex !important;
+  flex-direction: row !important;
+  align-items: center !important;
+  justify-content: flex-end !important;
+  gap: 5px !important;
+  margin-left: auto !important;
+  margin-right: 0 !important;
+  padding: 0 !important;
+  flex-shrink: 0 !important;
+  align-self: center !important;
+  position: relative !important;
+  z-index: 6 !important;
+  line-height: 1 !important;
+}
+
+[data-zs-toolbar][data-zs-before-follow] {
+  margin-left: auto !important;
+  margin-right: 10px !important;
+}
+
+[data-zs-after-toolbar] {
+  margin-left: 0 !important;
+  flex-shrink: 0 !important;
+}
+
+[data-zs-toolbar="comment"] {
+  margin-left: auto !important;
+  margin-right: 8px !important;
+  gap: 4px !important;
+}
+
+[data-zs-row] {
+  display: flex !important;
+  align-items: center !important;
+  gap: 8px !important;
+  width: 100% !important;
+}
+
+[data-zs-firstline-row] {
+  display: flex !important;
+  align-items: center !important;
+  gap: 0 !important;
+  width: 100% !important;
+}
+
+[data-zs-title-row] {
+  display: flex !important;
+  align-items: flex-start !important;
+  justify-content: space-between !important;
+  gap: 12px !important;
+}
+
+[data-zs-positioned] {
+  position: relative !important;
+}
+
+[data-zs-toolbar][data-zs-floating] {
+  position: absolute !important;
+  top: 12px !important;
+  right: 14px !important;
+  margin: 0 !important;
+  z-index: 25 !important;
+}
+
+[data-zs-select] {
+  appearance: none !important;
+  box-sizing: border-box !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  flex-shrink: 0 !important;
+  width: 26px !important;
+  height: 26px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 1.5px solid rgba(133, 144, 166, .42) !important;
+  border-radius: 7px !important;
+  background: transparent !important;
+  color: #8590a6 !important;
+  cursor: pointer !important;
+  font: 700 12px/1 system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif !important;
+  pointer-events: auto !important;
+  touch-action: manipulation !important;
+  transition: color .15s, background-color .15s, border-color .15s !important;
+}
+
+[data-zs-toolbar="comment"] [data-zs-select] {
+  width: 22px !important;
+  height: 22px !important;
+  border-radius: 6px !important;
+  font-size: 11px !important;
+}
+
+[data-zs-select] * {
+  pointer-events: none !important;
+}
+
+[data-zs-select]:hover {
+  color: #056de8 !important;
+  border-color: #056de8 !important;
+  background: rgba(5, 109, 232, .08) !important;
+}
+
+[data-zs-select][data-zs-selected="true"] {
+  background: #056de8 !important;
+  border-color: #056de8 !important;
+  color: #fff !important;
+}
+
+[data-zs-select] svg {
+  display: block !important;
+  width: 13px !important;
+  height: 13px !important;
+  fill: none !important;
+}
+
+[data-zs-toolbar="comment"] [data-zs-select] svg {
+  width: 11px !important;
+  height: 11px !important;
+}
+
+[data-zs-select] [data-zs-badge] {
+  display: none !important;
+  line-height: 1 !important;
+}
+
+[data-zs-select][data-zs-selected="true"] svg {
+  display: none !important;
+}
+
+[data-zs-select][data-zs-selected="true"] [data-zs-badge] {
+  display: block !important;
+}
+
+[data-zs-select]:focus-visible {
+  outline: 2px solid #056de8 !important;
+  outline-offset: 2px !important;
+}
+
+[data-zs-export] {
+  appearance: none !important;
+  box-sizing: border-box !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  flex-shrink: 0 !important;
+  width: 30px !important;
+  height: 30px !important;
+  margin: 0 !important;
+  padding: 6px !important;
+  border: 0 !important;
+  border-radius: 50% !important;
+  background: transparent !important;
+  color: #8590a6 !important;
+  cursor: pointer !important;
+  line-height: 1 !important;
+  pointer-events: auto !important;
+  touch-action: manipulation !important;
+  transition: color .15s, background-color .15s !important;
+}
+
+[data-zs-toolbar="comment"] [data-zs-export] {
+  width: 24px !important;
+  height: 24px !important;
+  padding: 4px !important;
+}
+
+[data-zs-export] * {
+  pointer-events: none !important;
+}
+
+[data-zs-export]:hover {
+  color: #056de8 !important;
+  background: rgba(5, 109, 232, .1) !important;
+}
+
+[data-zs-export]:focus-visible {
+  outline: 2px solid #056de8 !important;
+  outline-offset: 2px !important;
+}
+
+[data-zs-export][aria-busy="true"] {
+  color: #056de8 !important;
+  opacity: .65 !important;
+  cursor: progress !important;
+}
+
+[data-zs-export] svg {
+  display: block !important;
+  width: 17px !important;
+  height: 17px !important;
+  fill: none !important;
+}
+
+[data-zs-toolbar="comment"] [data-zs-export] svg {
+  width: 15px !important;
+  height: 15px !important;
+}
+
+html[data-theme="dark"] [data-zs-select] {
+  color: #99a3b8 !important;
+  border-color: rgba(153, 163, 184, .36) !important;
+}
+html[data-theme="dark"] [data-zs-select]:hover {
+  color: #3e9bff !important;
+  border-color: #3e9bff !important;
+  background: rgba(62, 155, 255, .14) !important;
+}
+html[data-theme="dark"] [data-zs-select][data-zs-selected="true"] {
+  background: #1772f6 !important;
+  border-color: #1772f6 !important;
+  color: #fff !important;
+}
+html[data-theme="dark"] [data-zs-export] {
+  color: #99a3b8 !important;
+}
+html[data-theme="dark"] [data-zs-export]:hover {
+  color: #3e9bff !important;
+  background: rgba(62, 155, 255, .14) !important;
+}
+
+@media print {
+  [data-zs-toolbar], [data-zs-toast-host], [data-zs-dock-host] {
+    display: none !important;
+  }
+}

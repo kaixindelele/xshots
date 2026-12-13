@@ -1,10 +1,10 @@
 {
   "manifest_version": 3,
-  "name": "Xshots · 推评截图",
+  "name": "Xshots · 推评与知乎截图",
   "short_name": "Xshots",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "homepage_url": "https://github.com/kaixindelele/xshots",
-  "description": "一键将 X / Twitter 帖子与多选评论合并生成高颜值 PNG 卡片并复制到剪贴板。100% 本地渲染，零登录、零追踪。",
+  "description": "一键将 X / Twitter 帖子、知乎回答 / 文章 / 想法与多选评论合并生成高颜值 PNG 卡片并复制到剪贴板。100% 本地渲染，零登录、零追踪。",
   "minimum_chrome_version": "109",
   "permissions": [
     "storage",
@@ -17,13 +17,17 @@
     "https://twitter.com/*",
     "https://*.twitter.com/*",
     "https://pbs.twimg.com/*",
-    "https://abs.twimg.com/*"
+    "https://abs.twimg.com/*",
+    "https://www.zhihu.com/*",
+    "https://zhuanlan.zhihu.com/*",
+    "https://static.zhihu.com/*",
+    "https://*.zhimg.com/*"
   ],
   "background": {
     "service_worker": "background.js"
   },
   "action": {
-    "default_title": "Xshots · 推评截图",
+    "default_title": "Xshots · 推评与知乎截图",
     "default_popup": "popup.html",
     "default_icon": {
       "16": "icons/icon16.png",
@@ -53,6 +57,21 @@
       ],
       "css": [
         "content.css"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://www.zhihu.com/*",
+        "https://zhuanlan.zhihu.com/*"
+      ],
+      "js": [
+        "vendor/html2canvas.min.js",
+        "shared.js",
+        "sites/zhihu.js"
+      ],
+      "css": [
+        "sites/zhihu.css"
       ],
       "run_at": "document_idle"
     }

@@ -1118,13 +1118,23 @@
     await message({ type: 'XS_COPY_PNG', dataUrl });
   }
 
+  function hasVisibleShowMore(root) {
+    if (!root) return false;
+    for (const el of root.querySelectorAll('[data-testid="tweet-text-show-more-link"]')) {
+      if (!el.isConnected) return true;
+      const r = el.getBoundingClientRect();
+      const s = getComputedStyle(el);
+      if (r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden') return true;
+    }
+    return false;
+  }
+
   async function exportPost(article, button) {
     if (busy) { toast('正在生成截图，请稍候。'); return; }
     busy = true;
     button?.setAttribute('aria-busy', 'true');
     try {
-      const collapsed = article.querySelector('[data-testid="tweet-text-show-more-link"]');
-      if (collapsed) throw new Error('请先点「显示更多」展开帖子，再复制完整截图。');
+      const hasCollapsed = hasVisibleShowMore(article);
       const stored = await chrome.storage.local.get('settings');
       const settings = normalizeSettings(stored.settings);
       const post = getPost(article);
@@ -1133,7 +1143,8 @@
       const capture = await renderArticle(article, settings);
       const canvas = frameImage(capture, settings, post);
       await copyPngToClipboard(await canvasToPngBlob(canvas));
-      toast(capture.scale < settings.scale ? '已复制到剪切板 · 长图已自动调整清晰度' : '已复制到剪切板，可直接粘贴');
+      const suffix = hasCollapsed ? ' · 含未展开长帖' : (capture.scale < settings.scale ? ' · 长图已自动调整清晰度' : '');
+      toast(`已复制到剪切板${suffix || '，可直接粘贴'}`);
     } catch (error) {
       console.warn('[Xshots]', error, error.assetUrl ? { kind: error.assetKind, url: error.assetUrl, code: error.code } : '');
       const text = /Extension context invalidated|Receiving end does not exist/i.test(error?.message)
@@ -1211,11 +1222,10 @@
       const settings = normalizeSettings(stored.settings);
       let maxWidth = 0;
       let totalHeight = 0;
+      let hasCollapsed = false;
       for (const entry of entries) {
         const target = entry.article?.isConnected ? entry.article : entry.snapshot;
-        if (target?.querySelector('[data-testid="tweet-text-show-more-link"]')) {
-          throw new Error('请先点「显示更多」展开所有已选帖子，再合并截图。');
-        }
+        if (hasVisibleShowMore(target)) hasCollapsed = true;
         if (entry.article?.isConnected) {
           const rect = entry.article.getBoundingClientRect();
           entry.width = Math.ceil(rect.width);
@@ -1246,9 +1256,8 @@
       await copyPngToClipboard(await canvasToPngBlob(canvas));
       const count = entries.length;
       clearSelection();
-      toast(scale < settings.scale
-        ? `已复制 ${count} 条帖子的合并截图 · 长图已自动调整清晰度`
-        : `已复制 ${count} 条帖子的合并截图，可直接粘贴`);
+      const suffix = hasCollapsed ? ' · 含未展开长回复' : (scale < settings.scale ? ' · 长图已自动调整清晰度' : '');
+      toast(`已复制 ${count} 条帖子的合并截图${suffix || '，可直接粘贴'}`);
     } catch (error) {
       console.warn('[Xshots]', error, error.assetUrl ? { kind: error.assetKind, url: error.assetUrl, code: error.code } : '');
       const text = /Extension context invalidated|Receiving end does not exist/i.test(error?.message)

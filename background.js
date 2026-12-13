@@ -1,10 +1,10 @@
-/* Xshots MV3 service worker: fetches X CDN images safely and coordinates background clipboard writes. */
+/* Xshots MV3 service worker: safely fetches X & Zhihu CDN images and coordinates background clipboard writes. */
 'use strict';
 
 const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
-const IMAGE_TIMEOUT_MS = 10000;
+const IMAGE_TIMEOUT_MS = 12000;
 const MAX_ACTIVE_READS = 6;
-const MAX_QUEUED_READS = 32;
+const MAX_QUEUED_READS = 64;
 const MAX_PNG_URL_LENGTH = 32 * 1024 * 1024;
 
 let activeReads = 0;
@@ -53,8 +53,9 @@ function isAuthorizedSender(sender) {
   try {
     const url = new URL(sender.url);
     if (url.protocol === 'chrome-extension:') return url.hostname === chrome.runtime.id;
-    return url.protocol === 'https:' && !url.username && !url.password && !url.port &&
-      /(^|\.)(x\.com|twitter\.com)$/.test(url.hostname);
+    if (url.protocol !== 'https:' || url.username || url.password || url.port) return false;
+    return /(^|\.)(x\.com|twitter\.com)$/i.test(url.hostname) ||
+      /^(?:www|zhuanlan)\.zhihu\.com$/i.test(url.hostname);
   } catch {
     return false;
   }
@@ -64,21 +65,41 @@ function imageError(code, text) {
   return Object.assign(new Error(text), { code });
 }
 
+function isZhihuImageHost(url) {
+  return /^(?:[a-z0-9-]+\.)*zhimg\.com$/i.test(url.hostname) ||
+    url.hostname === 'static.zhihu.com' ||
+    (url.hostname === 'www.zhihu.com' && url.pathname === '/equation');
+}
+
 function validateImageUrl(value) {
-  if (typeof value !== 'string' || value.length > 4096 ||
-      !/^https:\/\/(pbs\.twimg\.com|abs\.twimg\.com)\//i.test(value)) {
+  if (typeof value !== 'string' || value.length > 4096) {
     throw imageError('XS_IMAGE_SOURCE', '图片来源暂不支持直接读取');
   }
-  const url = new URL(value);
-  if (url.protocol !== 'https:' || url.username || url.password || url.port || url.hash ||
-      !['pbs.twimg.com', 'abs.twimg.com'].includes(url.hostname)) {
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
     throw imageError('XS_IMAGE_URL', '图片地址无效');
   }
-  const isFileImage = /\.(?:png|jpe?g|gif|webp|avif|svg)$/i.test(url.pathname);
-  const isPublicPath = url.hostname === 'pbs.twimg.com' &&
-    /^\/(?:media|profile_images|profile_banners|ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb|card_img|ad_img|semantic_core_img|community_banner_img|list_banner_img)\/.+/i.test(url.pathname);
-  if (!isFileImage && !isPublicPath) throw imageError('XS_IMAGE_PATH', '这张 X 图片的地址格式暂不支持');
-  return url.href;
+  if (url.protocol !== 'https:' || url.username || url.password || url.port || url.hash) {
+    throw imageError('XS_IMAGE_URL', '图片地址无效');
+  }
+
+  // X / Twitter official image CDNs
+  if (['pbs.twimg.com', 'abs.twimg.com'].includes(url.hostname)) {
+    const isFileImage = /\.(?:png|jpe?g|gif|webp|avif|svg)$/i.test(url.pathname);
+    const isPublicPath = url.hostname === 'pbs.twimg.com' &&
+      /^\/(?:media|profile_images|profile_banners|ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb|card_img|ad_img|semantic_core_img|community_banner_img|list_banner_img)\/.+/i.test(url.pathname);
+    if (!isFileImage && !isPublicPath) throw imageError('XS_IMAGE_PATH', '这张 X 图片的地址格式暂不支持');
+    return { href: url.href, site: 'x' };
+  }
+
+  // Zhihu official image CDNs & equation SVG endpoint
+  if (isZhihuImageHost(url)) {
+    return { href: url.href, site: 'zhihu' };
+  }
+
+  throw imageError('XS_IMAGE_SOURCE', '图片来源暂不支持直接读取');
 }
 
 function withReadSlot(task) {
@@ -108,25 +129,46 @@ function bytesToBase64(bytes) {
   return btoa(binary);
 }
 
-async function fetchImage(url) {
+function sniffImageMime(bytes, fallback) {
+  if (bytes.length >= 4) {
+    if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4E && bytes[3] === 0x47) return 'image/png';
+    if (bytes[0] === 0xFF && bytes[1] === 0xD8 && bytes[2] === 0xFF) return 'image/jpeg';
+    if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) return 'image/gif';
+    if (bytes.length >= 12 &&
+        bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+        bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) {
+      return 'image/webp';
+    }
+    const head = String.fromCharCode(...bytes.subarray(0, Math.min(64, bytes.length))).trimStart();
+    if (head.startsWith('<svg') || (head.startsWith('<?xml') && head.includes('<svg'))) return 'image/svg+xml';
+  }
+  return fallback;
+}
+
+async function fetchImage(target) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), IMAGE_TIMEOUT_MS);
   try {
-    const response = await fetch(url, {
+    const response = await fetch(target.href, {
       method: 'GET',
       cache: 'force-cache',
       credentials: 'omit',
-      redirect: 'error',
+      redirect: target.site === 'zhihu' ? 'follow' : 'error',
       referrerPolicy: 'no-referrer',
       signal: controller.signal
     });
     if (!response.ok) {
       throw Object.assign(imageError('XS_IMAGE_HTTP', `图片服务器返回 HTTP ${response.status}`), { status: response.status });
     }
-    const mime = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-    if (!/^image\/[a-z0-9.+-]+$/.test(mime)) throw new Error('服务器没有返回图片');
+    if (target.site === 'zhihu') {
+      const finalUrl = new URL(response.url || target.href);
+      if (!isZhihuImageHost(finalUrl)) {
+        throw imageError('XS_IMAGE_SOURCE', '图片来源暂不支持直接读取');
+      }
+    }
+    const headerMime = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
     const reportedSize = Number(response.headers.get('content-length'));
-    if (reportedSize > MAX_IMAGE_BYTES) throw new Error('图片超过 12 MB，请换一条帖子重试');
+    if (reportedSize > MAX_IMAGE_BYTES) throw new Error('图片超过 12 MB，请换一条内容重试');
     if (!response.body) throw new Error('图片内容为空');
 
     const reader = response.body.getReader();
@@ -140,7 +182,7 @@ async function fetchImage(url) {
         if (total > MAX_IMAGE_BYTES) {
           controller.abort();
           await reader.cancel().catch(() => {});
-          throw new Error('图片超过 12 MB，请换一条帖子重试');
+          throw new Error('图片超过 12 MB，请换一条内容重试');
         }
         chunks.push(value);
       }
@@ -154,6 +196,8 @@ async function fetchImage(url) {
       bytes.set(chunk, offset);
       offset += chunk.byteLength;
     }
+    const mime = /^image\/[a-z0-9.+-]+$/.test(headerMime) ? headerMime : sniffImageMime(bytes, '');
+    if (!/^image\/[a-z0-9.+-]+$/.test(mime)) throw new Error('服务器没有返回图片');
     return `data:${mime};base64,${bytesToBase64(bytes)}`;
   } catch (error) {
     if (error.name === 'AbortError') throw imageError('XS_IMAGE_TIMEOUT', '图片加载超时，请重试');
@@ -165,15 +209,15 @@ async function fetchImage(url) {
   }
 }
 
-async function fetchImageWithRetry(url) {
+async function fetchImageWithRetry(target) {
   try {
-    return await fetchImage(url);
+    return await fetchImage(target);
   } catch (error) {
     const transient = ['XS_IMAGE_NETWORK', 'XS_IMAGE_TIMEOUT'].includes(error.code) ||
       (error.code === 'XS_IMAGE_HTTP' && (error.status === 429 || error.status >= 500));
     if (!transient) throw error;
     await new Promise(resolve => setTimeout(resolve, 250));
-    return fetchImage(url);
+    return fetchImage(target);
   }
 }
 
@@ -185,8 +229,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   (async () => {
     if (message.type === 'XS_COPY_PNG') return xsCopyPng(message.dataUrl);
-    const url = validateImageUrl(message.url);
-    const dataUrl = await withReadSlot(() => fetchImageWithRetry(url));
+    const target = validateImageUrl(message.url);
+    const dataUrl = await withReadSlot(() => fetchImageWithRetry(target));
     return { ok: true, dataUrl };
   })().then(
     sendResponse,

@@ -15,6 +15,7 @@ $items = @(
   'shared.js',
   'content.js',
   'content.css',
+  'sites',
   'background.js',
   'offscreen.html',
   'offscreen.js',

@@ -4,12 +4,12 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light" />
-    <title>Xshots · 推评截图</title>
+    <title>Xshots · 推评与知乎截图</title>
     <link rel="stylesheet" href="popup.css" />
     <script src="shared.js" defer></script>
     <script src="popup.js" defer></script>
   </head>
-  <body>
+  <body data-site="x">
     <main class="app">
       <header class="header">
         <div class="brand">
@@ -20,11 +20,11 @@
             </svg>
           </div>
           <div>
-            <h1>Xshots<span>推评截图</span></h1>
-            <p>单帖快拍，或多选帖子与神评合并长图。</p>
+            <h1>Xshots<span>多站长图</span></h1>
+            <p id="brand-subtitle">支持 X 与知乎，单条快拍或多选评论合并长图。</p>
           </div>
         </div>
-        <span class="version">FOR X</span>
+        <span class="version" id="site-badge">X · 知乎</span>
       </header>
 
       <section class="preview-section" aria-label="导出样式预览">
@@ -46,21 +46,22 @@
                     <path d="m4.5 8 2 2 5-5" fill="none" stroke="white" stroke-width="1.5"/>
                   </svg>
                 </strong>
-                <span>@linjian_design</span>
+                <span id="sample-handle">@linjian_design</span>
               </div>
-              <svg class="x-mark" viewBox="0 0 24 24" aria-hidden="true">
+              <svg id="sample-mark-x" class="x-mark" viewBox="0 0 24 24" aria-hidden="true">
                 <path fill="currentColor" d="M18.9 2H22l-6.8 7.8L23.2 22h-6.3l-5-7.6L5.2 22H2l7.4-8.5L1.8 2h6.5l4.5 6.9L18.9 2Zm-1.1 18h1.7L7.3 3.9H5.5L17.8 20Z"/>
               </svg>
+              <span id="sample-mark-zhihu" class="zh-mark" aria-hidden="true" hidden>知</span>
             </div>
-            <p class="sample-content">把值得收藏的想法，<br />装进一张好看的图片。<span class="sample-spark">✳</span></p>
-            <div class="sample-meta">2026年11月12日 <span class="sample-metrics" id="sample-metrics">· &nbsp;♡ 128 &nbsp; ↗ 36</span></div>
+            <p class="sample-content" id="sample-content">把值得收藏的想法，<br />装进一张好看的图片。<span class="sample-spark">✳</span></p>
+            <div class="sample-meta"><span id="sample-date">2026年11月12日</span> <span class="sample-metrics" id="sample-metrics">· &nbsp;♡ 128 &nbsp; ↗ 36</span></div>
           </div>
           <div class="sample-source" id="sample-source">
-            <span>x.com/linjian_design/status/2032000000000000000</span>
+            <span id="sample-source-url">x.com/linjian_design/status/2032000000000000000</span>
             <span class="sample-watermark" id="sample-watermark" hidden></span>
           </div>
         </div>
-        <div class="preview-caption"><span><i></i>效果预览</span><span>保留原帖内容与图片</span></div>
+        <div class="preview-caption"><span><i></i>统一画布预览</span><span id="preview-hint">X 与知乎共用同一套风格</span></div>
       </section>
 
       <form id="settings-form">
@@ -84,8 +85,8 @@
 
         <fieldset class="detail-options" id="details-fieldset" disabled>
           <legend class="sr-only">截图包含的信息</legend>
-          <label class="toggle-row"><span>互动数据<small>点赞、回复与转帖</small></span><input type="checkbox" name="showMetrics" checked /><span class="toggle" aria-hidden="true"></span></label>
-          <label class="toggle-row"><span>原帖来源<small>方便找到原文</small></span><input type="checkbox" name="showSource" checked /><span class="toggle" aria-hidden="true"></span></label>
+          <label class="toggle-row"><span>互动数据<small id="metrics-hint">点赞、赞同与评论数</small></span><input type="checkbox" name="showMetrics" checked /><span class="toggle" aria-hidden="true"></span></label>
+          <label class="toggle-row"><span>原文来源<small id="source-hint">方便找到原帖 / 原文</small></span><input type="checkbox" name="showSource" checked /><span class="toggle" aria-hidden="true"></span></label>
           <label class="input-row"><span>水印文字<small>留空则不显示</small></span><input type="text" name="watermark" maxlength="40" placeholder="输入自定义水印" /></label>
         </fieldset>
       </form>
@@ -105,9 +106,13 @@
             <rect x="5" y="4" width="10" height="13" rx="1.6" stroke="currentColor" stroke-width="1.7"/>
             <path d="M8 4.2V3.6A1.1 1.1 0 0 1 9.1 2.5h1.8A1.1 1.1 0 0 1 12 3.6v.6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
           </svg>
-          <span id="export-label">复制当前帖子</span>
+          <span id="export-label">复制当前内容</span>
           <span class="file-type">PNG</span>
         </button>
+        <div id="quick-open" class="quick-open" hidden>
+          <button id="open-x" class="quick-open-btn" type="button">打开 X</button>
+          <button id="open-zhihu" class="quick-open-btn secondary" type="button">打开知乎</button>
+        </div>
         <p class="feedback" id="feedback" role="status" hidden></p>
       </div>
 
@@ -122,8 +127,9 @@
         <button id="help-button" type="button" aria-expanded="false" aria-controls="help-panel">使用提示 <span aria-hidden="true">↗</span></button>
       </footer>
       <div id="help-panel" class="help-panel" hidden>
-        <p>打开 X，点击帖子右上角「…」旁的相机按钮即可一键复制单帖；点击旁边的「+」按钮可多选主帖与神评，合并生成一张完整长图。</p>
-        <p>长帖请先点「显示更多」展开；视频会自动使用当前帧或封面。安装后若未看到按钮，刷新 X 页面即可。</p>
+        <p><strong>X / Twitter：</strong>点击帖子或评论右上角相机按钮一键复制，点击「+」多选合并长图；多图自动全宽竖排。</p>
+        <p><strong>知乎：</strong>在回答 / 文章 / 想法顶部右侧及每条评论右上角点击相机或「+」合并长图（支持父/子评论独立勾选与信息流作者补全）。</p>
+        <p>折叠长文请先展开再截图；安装或更新插件后若未看到按钮，刷新对应页面即可。</p>
       </div>
     </main>
   </body>
