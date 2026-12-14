@@ -1,8 +1,9 @@
-/* Xshots MV3 service worker: safely fetches X & Zhihu CDN images and coordinates background clipboard writes. */
+/* Xshots MV3 service worker: safely fetches X & Zhihu CDN images, resolves/downloads X videos, and coordinates clipboard writes. */
 'use strict';
 
 const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
 const IMAGE_TIMEOUT_MS = 12000;
+const VIDEO_META_TIMEOUT_MS = 10000;
 const MAX_ACTIVE_READS = 6;
 const MAX_QUEUED_READS = 64;
 const MAX_PNG_URL_LENGTH = 32 * 1024 * 1024;
@@ -100,6 +101,189 @@ function validateImageUrl(value) {
   }
 
   throw imageError('XS_IMAGE_SOURCE', '图片来源暂不支持直接读取');
+}
+
+function validateVideoUrl(value) {
+  if (typeof value !== 'string' || value.length > 4096) {
+    throw new Error('视频地址无效');
+  }
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error('视频地址无效');
+  }
+  if (url.protocol !== 'https:' || url.username || url.password || url.port || url.hash) {
+    throw new Error('视频地址无效');
+  }
+  if (url.hostname !== 'video.twimg.com') {
+    throw new Error('仅支持下载 X 官方视频域名（video.twimg.com）的视频');
+  }
+  if (!/\.mp4$/i.test(url.pathname)) {
+    throw new Error('仅支持下载 MP4 格式视频');
+  }
+  return url.href;
+}
+
+function syndicationToken(tweetId) {
+  return ((Number(tweetId) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, '');
+}
+
+function parseResolutionFromUrl(url) {
+  const m = /\/(\d{2,4})x(\d{2,4})\//.exec(url || '');
+  if (!m) return { width: 0, height: 0 };
+  return { width: Number(m[1]), height: Number(m[2]) };
+}
+
+function videoQualityLabel(width, height, isGif, bitrate) {
+  if (isGif) return 'GIF (MP4)';
+  const shortEdge = Math.min(width || 0, height || 0);
+  if (shortEdge >= 1080) return `1080p (${width}×${height})`;
+  if (shortEdge >= 720) return `720p (${width}×${height})`;
+  if (shortEdge >= 480) return `480p (${width}×${height})`;
+  if (shortEdge >= 360) return `360p (${width}×${height})`;
+  if (width && height) return `${width}×${height}`;
+  if (bitrate) return `${Math.round(bitrate / 1000)} kbps`;
+  return '原画 MP4';
+}
+
+function extractSyndicationVideos(payload) {
+  if (!payload || typeof payload !== 'object') return [];
+  const results = [];
+
+  const collectMediaDetails = list => {
+    if (!Array.isArray(list)) return;
+    for (const item of list) {
+      if (!item || (item.type !== 'video' && item.type !== 'animated_gif')) continue;
+      const isGif = item.type === 'animated_gif';
+      const variants = [];
+      const seen = new Set();
+      for (const v of item.video_info?.variants || []) {
+        const rawUrl = v?.url || v?.src;
+        if (typeof rawUrl !== 'string' || !/^https:\/\/video\.twimg\.com\//i.test(rawUrl)) continue;
+        const ct = (v.content_type || v.type || '').toLowerCase();
+        if (ct && !ct.includes('mp4')) continue;
+        if (!ct && !/\.mp4(?:[?#]|$)/i.test(rawUrl)) continue;
+        if (seen.has(rawUrl)) continue;
+        seen.add(rawUrl);
+        const { width, height } = parseResolutionFromUrl(rawUrl);
+        const bitrate = Number(v.bitrate) || 0;
+        variants.push({
+          url: rawUrl,
+          bitrate,
+          width,
+          height,
+          label: videoQualityLabel(width, height, isGif, bitrate)
+        });
+      }
+      if (variants.length) {
+        variants.sort((a, b) => (b.width * b.height - a.width * a.height) || (b.bitrate - a.bitrate));
+        results.push({
+          id: String(item.id_str || item.media_key || results.length + 1),
+          isGif,
+          durationMs: Number(item.video_info?.duration_millis) || 0,
+          poster: typeof item.media_url_https === 'string' ? item.media_url_https : '',
+          variants
+        });
+      }
+    }
+  };
+
+  collectMediaDetails(payload.mediaDetails);
+
+  // Fallback to top-level `video` object if `mediaDetails` was absent.
+  if (!results.length && payload.video && Array.isArray(payload.video.variants)) {
+    const variants = [];
+    const seen = new Set();
+    const isGif = payload.video.contentType === 'gif';
+    for (const v of payload.video.variants) {
+      const rawUrl = v?.src || v?.url;
+      if (typeof rawUrl !== 'string' || !/^https:\/\/video\.twimg\.com\//i.test(rawUrl)) continue;
+      const ct = (v.type || v.content_type || '').toLowerCase();
+      if (ct && !ct.includes('mp4')) continue;
+      if (!ct && !/\.mp4(?:[?#]|$)/i.test(rawUrl)) continue;
+      if (seen.has(rawUrl)) continue;
+      seen.add(rawUrl);
+      const { width, height } = parseResolutionFromUrl(rawUrl);
+      variants.push({
+        url: rawUrl,
+        bitrate: 0,
+        width,
+        height,
+        label: videoQualityLabel(width, height, isGif, 0)
+      });
+    }
+    if (variants.length) {
+      variants.sort((a, b) => (b.width * b.height - a.width * a.height));
+      results.push({
+        id: '1',
+        isGif,
+        durationMs: Number(payload.video.durationMs) || 0,
+        poster: typeof payload.video.poster === 'string' ? payload.video.poster : '',
+        variants
+      });
+    }
+  }
+
+  // Also check quoted tweet if primary tweet itself has no video.
+  if (!results.length && payload.quoted_tweet) {
+    return extractSyndicationVideos(payload.quoted_tweet);
+  }
+  return results;
+}
+
+async function resolveXVideo(tweetId) {
+  if (typeof tweetId !== 'string' || !/^\d{1,24}$/.test(tweetId)) {
+    throw new Error('无法识别这条帖子的 ID。');
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), VIDEO_META_TIMEOUT_MS);
+  try {
+    const token = syndicationToken(tweetId);
+    const url = `https://cdn.syndication.twimg.com/tweet-result?id=${tweetId}&lang=zh&token=${encodeURIComponent(token)}`;
+    const response = await fetch(url, {
+      method: 'GET',
+      credentials: 'omit',
+      referrerPolicy: 'no-referrer',
+      signal: controller.signal
+    });
+    if (!response.ok) {
+      throw new Error(`暂时无法解析该帖视频（HTTP ${response.status}），请刷新 X 页面后重试。`);
+    }
+    const payload = await response.json();
+    const videos = extractSyndicationVideos(payload);
+    return {
+      ok: true,
+      username: payload?.user?.screen_name || '',
+      videos
+    };
+  } catch (error) {
+    if (error.name === 'AbortError') throw new Error('解析视频超时，请重试。');
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
+}
+
+function sanitizeFilename(name) {
+  const clean = String(name || 'Xshots_video.mp4')
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+    .replace(/\s+/g, '_')
+    .slice(0, 120);
+  return clean.toLowerCase().endsWith('.mp4') ? clean : `${clean}.mp4`;
+}
+
+async function downloadXVideo(rawUrl, suggestedFilename) {
+  const url = validateVideoUrl(rawUrl);
+  const filename = sanitizeFilename(suggestedFilename);
+  const downloadId = await chrome.downloads.download({
+    url,
+    filename,
+    conflictAction: 'uniquify',
+    saveAs: false
+  });
+  return { ok: true, downloadId, filename };
 }
 
 function withReadSlot(task) {
@@ -222,13 +406,17 @@ async function fetchImageWithRetry(target) {
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (!message || !['XS_FETCH_IMAGE', 'XS_COPY_PNG'].includes(message.type)) return false;
+  if (!message || !['XS_FETCH_IMAGE', 'XS_COPY_PNG', 'XS_RESOLVE_X_VIDEO', 'XS_DOWNLOAD_VIDEO'].includes(message.type)) {
+    return false;
+  }
   if (!isAuthorizedSender(sender)) {
     sendResponse({ ok: false, error: '消息来源无效' });
     return false;
   }
   (async () => {
     if (message.type === 'XS_COPY_PNG') return xsCopyPng(message.dataUrl);
+    if (message.type === 'XS_RESOLVE_X_VIDEO') return resolveXVideo(message.tweetId);
+    if (message.type === 'XS_DOWNLOAD_VIDEO') return downloadXVideo(message.url, message.filename);
     const target = validateImageUrl(message.url);
     const dataUrl = await withReadSlot(() => fetchImageWithRetry(target));
     return { ok: true, dataUrl };

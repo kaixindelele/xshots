@@ -21,7 +21,7 @@
           </div>
           <div>
             <h1>Xshots<span>多站长图</span></h1>
-            <p id="brand-subtitle">支持 X 与知乎，单条快拍或多选评论合并长图。</p>
+            <p id="brand-subtitle">支持 X 与知乎，单条快拍、评论合图与视频下载。</p>
           </div>
         </div>
         <span class="version" id="site-badge">X · 知乎</span>
@@ -109,6 +109,31 @@
           <span id="export-label">复制当前内容</span>
           <span class="file-type">PNG</span>
         </button>
+
+        <section id="video-panel" class="video-panel" data-state="idle" hidden aria-label="X 视频下载">
+          <div class="video-head">
+            <span class="video-title">
+              <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <rect x="1.8" y="3.2" width="9.2" height="9.6" rx="1.8" stroke="currentColor" stroke-width="1.4"/>
+                <path d="m11 6.5 3.2-1.9v6.8L11 9.5" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+              </svg>
+              <span>X 视频下载</span>
+              <small id="video-meta"></small>
+            </span>
+            <button id="video-probe-btn" class="video-probe-btn" type="button">检测视频</button>
+          </div>
+          <div id="video-controls" class="video-controls" hidden>
+            <select id="video-index" class="video-select video-index" aria-label="选择视频" hidden></select>
+            <select id="video-quality" class="video-select" aria-label="选择视频清晰度"></select>
+            <button id="video-download-btn" class="video-download-btn" type="button">
+              <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M8 2.5v7.8m0 0-3-3m3 3 3-3M2.8 12.8h10.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+              <span id="video-download-label">下载 MP4</span>
+            </button>
+          </div>
+        </section>
+
         <div id="quick-open" class="quick-open" hidden>
           <button id="open-x" class="quick-open-btn" type="button">打开 X</button>
           <button id="open-zhihu" class="quick-open-btn secondary" type="button">打开知乎</button>
@@ -122,14 +147,14 @@
             <rect x="3" y="6" width="8" height="6" rx="1.5" stroke="currentColor"/>
             <path d="M4.5 6V4a2.5 2.5 0 0 1 5 0v2" stroke="currentColor"/>
           </svg>
-          100% 本地渲染，零追踪
+          100% 本地处理，零追踪
         </span>
         <button id="help-button" type="button" aria-expanded="false" aria-controls="help-panel">使用提示 <span aria-hidden="true">↗</span></button>
       </footer>
       <div id="help-panel" class="help-panel" hidden>
-        <p><strong>X / Twitter：</strong>点击帖子或评论右上角相机按钮一键复制，点击「+」多选合并长图；多图自动全宽竖排。</p>
-        <p><strong>知乎：</strong>在回答 / 文章 / 想法顶部右侧及每条评论右上角点击相机或「+」合并长图（支持父/子评论独立勾选与信息流作者补全）。</p>
-        <p>折叠长文请先展开再截图；安装或更新插件后若未看到按钮，刷新对应页面即可。</p>
+        <p><strong>X / Twitter：</strong>点右上角相机一键截图、点「+」多选合图；若当前帖子含视频或 GIF，打开本面板即可选择清晰度一键下载原画 MP4。</p>
+        <p><strong>知乎：</strong>在回答 / 文章 / 想法顶部右侧及每条评论右上角点相机或「+」合并长图（支持父/子评论独立勾选与信息流作者补全）。</p>
+        <p>更新插件后若未检测到视频或按钮，刷新对应页面即可。</p>
       </div>
     </main>
   </body>

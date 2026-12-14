@@ -12,6 +12,16 @@
   const statusText = document.querySelector('#status-text');
   const feedback = document.querySelector('#feedback');
 
+  // X video download UI elements
+  const videoPanel = document.querySelector('#video-panel');
+  const videoMeta = document.querySelector('#video-meta');
+  const videoProbeBtn = document.querySelector('#video-probe-btn');
+  const videoControls = document.querySelector('#video-controls');
+  const videoIndexSelect = document.querySelector('#video-index');
+  const videoQualitySelect = document.querySelector('#video-quality');
+  const videoDownloadBtn = document.querySelector('#video-download-btn');
+  const videoDownloadLabel = document.querySelector('#video-download-label');
+
   const SITE_META = {
     x: {
       name: 'X',
@@ -48,9 +58,22 @@
   let saveFailed = false;
   let detecting = false;
 
+  // X video state
+  let videoPost = null;
+  let videoList = [];
+  let videoProbing = false;
+
   function showFeedback(message = '') {
     feedback.textContent = message;
     feedback.hidden = !message;
+  }
+
+  function formatDuration(ms) {
+    const sec = Math.round((Number(ms) || 0) / 1000);
+    if (sec <= 0) return '';
+    const m = Math.floor(sec / 60);
+    const s = String(sec % 60).padStart(2, '0');
+    return `${m}:${s}`;
   }
 
   function applySiteTheme(site) {
@@ -68,6 +91,9 @@
     document.querySelector('#sample-mark-zhihu').toggleAttribute('hidden', visualSite !== 'zhihu');
     document.querySelector('#metrics-hint').textContent = site ? meta.metricsHint : '点赞、赞同与评论数';
     document.querySelector('#source-hint').textContent = site ? meta.sourceHint : '方便找到原帖 / 原文';
+    if (site !== 'x') {
+      videoPanel.hidden = true;
+    }
   }
 
   function renderSettings() {
@@ -93,6 +119,160 @@
     }
   }
 
+  // ---------- X video panel helpers ----------
+  function populateQualitySelect(videoIndex) {
+    const video = videoList[videoIndex];
+    videoQualitySelect.replaceChildren();
+    if (!video || !Array.isArray(video.variants)) return;
+    video.variants.forEach((v, idx) => {
+      const opt = document.createElement('option');
+      opt.value = String(idx);
+      opt.textContent = v.label || `清晰度 ${idx + 1}`;
+      videoQualitySelect.append(opt);
+    });
+    const dur = formatDuration(video.durationMs);
+    const metaParts = [];
+    if (video.isGif) metaParts.push('GIF');
+    else if (dur) metaParts.push(dur);
+    if (videoList.length > 1) metaParts.push(`共 ${videoList.length} 个`);
+    videoMeta.textContent = metaParts.join(' · ');
+  }
+
+  function renderVideoPanel(state, metaText = '') {
+    if (currentSite !== 'x') {
+      videoPanel.hidden = true;
+      return;
+    }
+    videoPanel.hidden = false;
+    videoPanel.dataset.state = state;
+    if (state === 'ready' && videoList.length) {
+      videoProbeBtn.hidden = true;
+      videoControls.hidden = false;
+      videoIndexSelect.replaceChildren();
+      if (videoList.length > 1) {
+        videoList.forEach((v, idx) => {
+          const opt = document.createElement('option');
+          opt.value = String(idx);
+          opt.textContent = `视频 ${idx + 1}`;
+          videoIndexSelect.append(opt);
+        });
+        videoIndexSelect.hidden = false;
+      } else {
+        videoIndexSelect.hidden = true;
+      }
+      populateQualitySelect(0);
+      videoDownloadBtn.disabled = false;
+      videoDownloadLabel.textContent = '下载 MP4';
+    } else if (state === 'loading') {
+      videoMeta.textContent = metaText || '正在解析视频…';
+      videoProbeBtn.hidden = true;
+      videoControls.hidden = true;
+    } else {
+      videoMeta.textContent = metaText || '未检测到视频';
+      videoProbeBtn.hidden = false;
+      videoProbeBtn.disabled = false;
+      videoProbeBtn.textContent = '检测视频';
+      videoControls.hidden = true;
+    }
+  }
+
+  async function probeXVideos({ userInitiated = false } = {}) {
+    if (videoProbing || currentSite !== 'x') return;
+    if (!isExtension) {
+      // Demo preview with sample MP4 options
+      videoPost = { id: '2132089000000000000', username: 'linjian_design' };
+      videoList = [{
+        id: '1',
+        isGif: false,
+        durationMs: 13000,
+        variants: [
+          { url: 'https://video.twimg.com/demo/1080.mp4', label: '1080p (1920×1080)' },
+          { url: 'https://video.twimg.com/demo/720.mp4', label: '720p (1280×720)' },
+          { url: 'https://video.twimg.com/demo/480.mp4', label: '480p (854×480)' }
+        ]
+      }];
+      renderVideoPanel('ready');
+      return;
+    }
+    if (!activeTab?.id) return;
+    videoProbing = true;
+    renderVideoPanel('loading', '正在解析原画视频…');
+    try {
+      const response = await chrome.tabs.sendMessage(activeTab.id, { type: 'XS_GET_VIDEOS' });
+      if (response?.ok && Array.isArray(response.videos) && response.videos.length) {
+        videoPost = response.post || null;
+        videoList = response.videos;
+        renderVideoPanel('ready');
+      } else {
+        videoPost = response?.post || null;
+        videoList = [];
+        renderVideoPanel('idle', '当前帖子无视频');
+        if (userInitiated && response?.error) showFeedback(response.error);
+      }
+    } catch {
+      videoList = [];
+      renderVideoPanel('idle', '请刷新 X 页面后重试');
+      if (userInitiated) showFeedback('页面连接已断开，请刷新 X 页面后重试。');
+    } finally {
+      videoProbing = false;
+    }
+  }
+
+  videoIndexSelect.addEventListener('change', () => {
+    populateQualitySelect(Number(videoIndexSelect.value) || 0);
+  });
+
+  videoProbeBtn.addEventListener('click', () => {
+    showFeedback();
+    void probeXVideos({ userInitiated: true });
+  });
+
+  videoDownloadBtn.addEventListener('click', async () => {
+    showFeedback();
+    if (!isExtension) {
+      showFeedback('这是外观预览。加载到 Chrome 后，在含视频的 X 帖子上即可一键下载原画 MP4。');
+      return;
+    }
+    const vIdx = videoIndexSelect.hidden ? 0 : (Number(videoIndexSelect.value) || 0);
+    const qIdx = Number(videoQualitySelect.value) || 0;
+    const video = videoList[vIdx];
+    const variant = video?.variants?.[qIdx];
+    if (!variant?.url) {
+      showFeedback('未找到可下载的视频地址，请点击重新检测。');
+      return;
+    }
+    videoDownloadBtn.disabled = true;
+    videoDownloadLabel.textContent = '开始下载…';
+    try {
+      const user = videoPost?.username || 'x';
+      const id = videoPost?.id || Date.now();
+      const shortQ = variant.height ? `${Math.min(variant.width || variant.height, variant.height)}p` : (video.isGif ? 'gif' : 'mp4');
+      const idxSuffix = videoList.length > 1 ? `_${vIdx + 1}` : '';
+      const filename = `Xshots_${user}_${id}${idxSuffix}_${shortQ}.mp4`;
+      const res = await chrome.runtime.sendMessage({
+        type: 'XS_DOWNLOAD_VIDEO',
+        url: variant.url,
+        filename
+      });
+      if (!res?.ok) {
+        showFeedback(res?.error || '触发下载失败，请重试。');
+        videoDownloadLabel.textContent = '下载 MP4';
+        return;
+      }
+      videoDownloadLabel.textContent = '已开始下载 ✓';
+      setTimeout(() => {
+        videoDownloadLabel.textContent = '下载 MP4';
+        videoDownloadBtn.disabled = false;
+      }, 1800);
+      return;
+    } catch {
+      showFeedback('下载请求失败，请在扩展页刷新 Xshots 后重试。');
+      videoDownloadLabel.textContent = '下载 MP4';
+    }
+    videoDownloadBtn.disabled = false;
+  });
+
+  // ---------- status & page detection ----------
   function readyActionLabel() {
     if (selectedCount > 1) return `合并复制已选 ${selectedCount} 条`;
     return currentSite === 'zhihu' ? '复制当前内容' : '复制当前帖子';
@@ -118,9 +298,11 @@
     if (detecting) return;
     if (!isExtension) {
       const urlSite = new URLSearchParams(location.search).get('site');
-      applySiteTheme(urlSite === 'zhihu' ? 'zhihu' : 'x');
+      const site = urlSite === 'zhihu' ? 'zhihu' : 'x';
+      applySiteTheme(site);
       document.body.dataset.demo = 'true';
       setStatus('demo', '交互预览 · X 与知乎共用同一套样式');
+      if (site === 'x') void probeXVideos();
       return;
     }
     detecting = true;
@@ -141,6 +323,7 @@
         response = await chrome.tabs.sendMessage(activeTab.id, { type: 'XS_STATUS' });
       } catch {
         selectedCount = 0;
+        if (site === 'x') renderVideoPanel('idle', '请先刷新 X 页面');
         setStatus('unavailable', `请刷新${meta.name}页面，再重新检测`);
         return;
       }
@@ -151,6 +334,15 @@
           : `已就绪 · 复制当前最显眼的${meta.noun}`);
       } else {
         setStatus('empty', `还没有找到${meta.noun}，请滚动或稍后重试`);
+      }
+
+      if (site === 'x') {
+        if (response?.hasVideo) {
+          void probeXVideos();
+        } else {
+          videoList = [];
+          renderVideoPanel('idle', '当前帖子无视频');
+        }
       }
     } catch {
       selectedCount = 0;

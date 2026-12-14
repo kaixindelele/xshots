@@ -1270,6 +1270,86 @@
     }
   }
 
+  // ---------- X video discovery & resolution ----------
+  const videoStore = new Map(); // tweetId -> videos[]
+  const MAX_VIDEO_STORE = 200;
+  let videoProbeSeq = 0;
+
+  function cacheTweetVideos(tweetId, videos) {
+    if (!tweetId || !Array.isArray(videos) || !videos.length) return;
+    if (videoStore.has(tweetId)) videoStore.delete(tweetId);
+    videoStore.set(tweetId, videos);
+    if (videoStore.size > MAX_VIDEO_STORE) {
+      videoStore.delete(videoStore.keys().next().value);
+    }
+  }
+
+  window.addEventListener('message', event => {
+    if (event.source !== window || event.origin !== location.origin) return;
+    const data = event.data;
+    if (data?.type === 'XS_VIDEO_CAPTURED' && data.tweetId && Array.isArray(data.videos)) {
+      cacheTweetVideos(String(data.tweetId), data.videos);
+    }
+  });
+
+  function probeMainWorldVideos(tweetId) {
+    if (!tweetId) return Promise.resolve([]);
+    return new Promise(resolve => {
+      const reqId = `vp_${++videoProbeSeq}_${Date.now()}`;
+      const timer = setTimeout(() => {
+        window.removeEventListener('message', onMsg);
+        resolve([]);
+      }, 450);
+      function onMsg(event) {
+        if (event.source !== window || event.origin !== location.origin) return;
+        const d = event.data;
+        if (d?.type !== 'XS_VIDEO_PROBE_RES' || d.reqId !== reqId) return;
+        clearTimeout(timer);
+        window.removeEventListener('message', onMsg);
+        const videos = Array.isArray(d.videos) ? d.videos : [];
+        if (videos.length) cacheTweetVideos(tweetId, videos);
+        resolve(videos);
+      }
+      window.addEventListener('message', onMsg);
+      window.postMessage({ type: 'XS_VIDEO_PROBE_REQ', reqId, tweetId }, location.origin);
+    });
+  }
+
+  function extractDomDirectVideos(article) {
+    if (!article) return [];
+    const results = [];
+    const seen = new Set();
+    for (const video of article.querySelectorAll('video')) {
+      const src = video.currentSrc || video.getAttribute('src') ||
+        video.querySelector('source[src]')?.getAttribute('src') || '';
+      if (!/^https:\/\/video\.twimg\.com\/.+\.mp4(?:[?#]|$)/i.test(src)) continue;
+      if (seen.has(src)) continue;
+      seen.add(src);
+      const isGif = /\/tweet_video\//i.test(src);
+      results.push({
+        id: String(results.length + 1),
+        isGif,
+        durationMs: Number.isFinite(video.duration) ? Math.round(video.duration * 1000) : 0,
+        poster: video.poster || '',
+        variants: [{
+          url: src,
+          bitrate: 0,
+          width: video.videoWidth || 0,
+          height: video.videoHeight || 0,
+          label: isGif ? 'GIF (MP4)' : (video.videoWidth && video.videoHeight ? `${video.videoWidth}×${video.videoHeight}` : '原画 MP4')
+        }]
+      });
+    }
+    return results;
+  }
+
+  function articleHasVideo(article) {
+    if (!article) return false;
+    if (article.querySelector('video, [data-testid="videoPlayer"], [data-testid="videoComponent"]')) return true;
+    const post = getPost(article);
+    return Boolean(post && videoStore.has(post.id));
+  }
+
   function visiblePost() {
     return [...document.querySelectorAll(TWEET)].map(article => {
       const rect = article.getBoundingClientRect();
@@ -1278,14 +1358,98 @@
     }).filter(item => item.score > 0).sort((a, b) => b.score - a.score)[0]?.article;
   }
 
+  function findVideoTarget() {
+    const statusPost = parsePostUrl(location.href);
+    const tweets = [...document.querySelectorAll(TWEET)];
+
+    // 1. On a tweet detail page, prefer the primary status tweet if it has a video.
+    if (statusPost) {
+      const mainArticle = tweets.find(a => getPost(a)?.id === statusPost.id);
+      if (mainArticle && articleHasVideo(mainArticle)) {
+        return { article: mainArticle, post: statusPost, hasVideo: true };
+      }
+    }
+
+    // 2. Otherwise pick the most visible tweet on screen that contains a video.
+    const visibleVideo = tweets
+      .filter(articleHasVideo)
+      .map(article => {
+        const rect = article.getBoundingClientRect();
+        const visible = Math.max(0, Math.min(rect.bottom, innerHeight) - Math.max(rect.top, 0));
+        return { article, score: visible && rect.right > 0 && rect.left < innerWidth ? visible / Math.min(rect.height, innerHeight) - Math.abs(rect.top) / 100000 : 0 };
+      })
+      .filter(item => item.score > 0)
+      .sort((a, b) => b.score - a.score)[0]?.article;
+
+    if (visibleVideo) {
+      return { article: visibleVideo, post: getPost(visibleVideo) || statusPost, hasVideo: true };
+    }
+
+    // 3. Fallback to primary status tweet or visible tweet (no video detected in DOM yet).
+    const fallbackArticle = (statusPost && tweets.find(a => getPost(a)?.id === statusPost.id)) || visiblePost();
+    const fallbackPost = (fallbackArticle && getPost(fallbackArticle)) || statusPost;
+    return { article: fallbackArticle, post: fallbackPost, hasVideo: false };
+  }
+
+  async function resolveVideosForTarget() {
+    const target = findVideoTarget();
+    const post = target.post;
+    if (!post?.id) {
+      return { ok: false, error: '当前画面没有可识别的 X 帖子，请滚动到包含视频的帖子位置。' };
+    }
+
+    let videos = videoStore.get(post.id) || [];
+    if (!videos.length) {
+      videos = await probeMainWorldVideos(post.id);
+    }
+    if (!videos.length && target.article) {
+      videos = extractDomDirectVideos(target.article);
+    }
+    // Check quoted tweet inside article if primary tweet itself has no video.
+    if (!videos.length && target.article) {
+      for (const a of target.article.querySelectorAll('a[href*="/status/"]')) {
+        const q = parsePostUrl(a.href);
+        if (q && q.id !== post.id) {
+          videos = videoStore.get(q.id) || await probeMainWorldVideos(q.id);
+          if (videos.length) break;
+        }
+      }
+    }
+    // Official Twitter Syndication CDN fallback (handles already-open tabs / public videos).
+    if (!videos.length) {
+      try {
+        const res = await message({ type: 'XS_RESOLVE_X_VIDEO', tweetId: post.id });
+        if (Array.isArray(res?.videos) && res.videos.length) {
+          videos = res.videos;
+          cacheTweetVideos(post.id, videos);
+        }
+      } catch (err) {
+        if (target.hasVideo) {
+          return { ok: false, error: err?.message || '未能解析该视频，请刷新 X 页面后重试。' };
+        }
+      }
+    }
+
+    return { ok: true, post, videos };
+  }
+
   chrome.runtime.onMessage.addListener((payload, _sender, respond) => {
     if (payload?.type === 'XS_STATUS') {
+      const vt = findVideoTarget();
       respond({
         ok: true,
         count: document.querySelectorAll(TWEET).length,
         selectedCount: selectedPosts.size,
-        busy
+        busy,
+        hasVideo: Boolean(vt.hasVideo),
+        videoPost: vt.post ? { id: vt.post.id, username: vt.post.username } : null
       });
+    } else if (payload?.type === 'XS_GET_VIDEOS') {
+      resolveVideosForTarget().then(
+        respond,
+        error => respond({ ok: false, error: error?.message || '获取视频信息失败，请刷新页面后重试。' })
+      );
+      return true;
     } else if (payload?.type === 'XS_EXPORT_VISIBLE') {
       if (busy) { respond({ ok: false, error: '正在生成截图，请稍候。' }); return; }
       if (selectedPosts.size > 1) {
