@@ -45,6 +45,49 @@
       null;
   }
 
+  function findPrimaryEngagementGroup(root) {
+    const triggers = [...root.querySelectorAll('[data-engagement-action="reply"], [data-testid="reply"]')]
+      .filter(el => !el.closest('[data-testid="quoteTweet"], [data-testid="card.wrapper"]'));
+    for (const el of triggers) {
+      const grp = el.closest('[role="group"]');
+      if (grp && root.contains(grp)) return grp;
+    }
+    return null;
+  }
+
+  function findPostTailNoiseNodes(root) {
+    const noise = new Set();
+    const author = findAuthorBlock(root);
+    const engGroup = findPrimaryEngagementGroup(root);
+
+    // 1. Everything rendered AFTER the tweet's own engagement bar inside <article>
+    //    (on logged-in new x-web, this holds the "Relevant / View quotes" bar and
+    //     the inline reply composer containing the logged-in user's avatar).
+    if (engGroup) {
+      for (let cur = engGroup; cur && cur !== root; cur = cur.parentElement) {
+        for (let sib = cur.nextElementSibling; sib; sib = sib.nextElementSibling) {
+          if (!author || !sib.contains(author)) noise.add(sib);
+        }
+      }
+    }
+
+    // 2. Explicit fallback: any inline reply composer block inside <article>.
+    const composerSelector = 'textarea, [contenteditable="true"], [role="textbox"], [data-testid="tweetTextarea_0"], [data-testid="inline_reply_offscreen"], [data-testid="tweetButtonInline"], [data-composing]';
+    for (const input of root.querySelectorAll(composerSelector)) {
+      let block = input;
+      while (block.parentElement && block.parentElement !== root) {
+        const parent = block.parentElement;
+        if ((author && parent.contains(author)) || (engGroup && parent.contains(engGroup))) break;
+        block = parent;
+      }
+      if (block !== root && (!author || !block.contains(author))) {
+        noise.add(block);
+      }
+    }
+
+    return [...noise];
+  }
+
   function findPhotoContainers(root) {
     const legacy = [...root.querySelectorAll('[data-testid="tweetPhoto"]')];
     if (legacy.length) return legacy;
@@ -109,9 +152,10 @@
 
   function prefetchArticleImages(article) {
     if (!article?.isConnected) return;
+    const tailNoise = findPostTailNoiseNodes(article);
     const urls = [];
     article.querySelectorAll('img').forEach(img => {
-      if (img.closest('[data-xs-export], [data-xs-select]')) return;
+      if (img.closest('[data-xs-export], [data-xs-select]') || tailNoise.some(n => n === img || n.contains(img))) return;
       if (!img.getClientRects().length) return;
       const url = imageSource(img);
       if (url && /^https:\/\/(?:pbs|abs)\.twimg\.com\//i.test(url) &&
@@ -255,6 +299,7 @@
       }
       entry.background = effectiveBackground(article);
       const snapshot = article.cloneNode(true);
+      findPostTailNoiseNodes(snapshot).forEach(node => node.remove());
       snapshot.querySelectorAll('[data-xs-export], [data-xs-select], script, iframe').forEach(node => node.remove());
       snapshot.querySelectorAll('video').forEach(video => {
         const ph = document.createElement('div');
@@ -437,51 +482,71 @@
     if (!author) return false;
     const authorBox = author.getBoundingClientRect();
     if (!authorBox.width || !authorBox.height) return false;
-    // Find the first visible header control (works on both legacy X and new x-web
-    // with button[data-slot="xds-menu-trigger"]). Strictly exclude bottom engagement bar.
-    const controls = ownElements(article, 'button, [role="button"], [data-testid="caret"]')
-      .filter(node => !author.contains(node) && !node.closest('[data-xs-export], [data-xs-select], [data-testid="quoteTweet"], [data-testid="card.wrapper"], [data-engagement-action], [role="group"]'))
-      .map(node => ({ node, box: node.getBoundingClientRect() }))
-      .filter(({ box }) => box.width > 0 && box.height > 0 &&
-        box.left >= authorBox.left &&
-        Math.abs(box.top + box.height / 2 - (authorBox.top + Math.min(authorBox.height, 36) / 2)) <= 24)
-      .sort((a, b) => a.box.left - b.box.left);
-    const first = controls[0];
+    const articleBox = article.getBoundingClientRect();
+    // Anchor strictly to the top-right header action group (never picking up
+    // left-side controls on the next line such as "Show original" / translation settings).
+    const headerMinLeft = Math.max(authorBox.left + 80, articleBox.left + articleBox.width * 0.52);
+    const headerCenterY = authorBox.top + Math.min(authorBox.height, 36) / 2;
+    const headerMaxTop = Math.max(authorBox.bottom - 2, headerCenterY + 12);
 
-    if (first) {
-      // Join the native action group itself. Placing the camera before a
-      // stretching action-group container leaves a large empty gap and aligns
-      // it with a two-line author block instead of the other buttons.
-      for (let row = first.node.parentElement; row && row !== article; row = row.parentElement) {
+    const isHeaderControl = ({ node, box }) =>
+      box.width > 0 && box.height > 0 &&
+      box.width <= 64 && box.height <= 48 &&
+      box.left >= headerMinLeft &&
+      box.top >= authorBox.top - 14 &&
+      box.top <= headerMaxTop &&
+      Math.abs(box.top + box.height / 2 - headerCenterY) <= 22 &&
+      !node.closest('[data-xs-export], [data-xs-select], [data-testid="quoteTweet"], [data-testid="card.wrapper"], [data-engagement-action], [role="group"]');
+
+    const allCandidates = ownElements(article, 'button, [role="button"], [data-testid="caret"]')
+      .filter(node => !author.contains(node))
+      .map(node => ({ node, box: node.getBoundingClientRect() }))
+      .filter(isHeaderControl);
+
+    // Prefer the right-most More / caret menu trigger as the reliable header anchor.
+    const menuTrigger = [...allCandidates]
+      .filter(({ node }) =>
+        node.matches('[data-slot="xds-menu-trigger"], [data-testid="caret"], [aria-label="More"], [aria-label="更多"]'))
+      .sort((a, b) => b.box.left - a.box.left)[0];
+
+    const controls = allCandidates.sort((a, b) => a.box.left - b.box.left);
+    const anchor = menuTrigger || controls[controls.length - 1];
+
+    if (anchor) {
+      // Walk up from the right-most header control (e.g. More "...") to find its
+      // dedicated top-right flex-row toolbar (which may also hold Grok on its left).
+      for (let row = anchor.node.parentElement; row && row !== article; row = row.parentElement) {
         if (row.contains(author)) break;
         const style = getComputedStyle(row);
         if (style.display.includes('flex') && style.flexDirection === 'row' &&
-            row.contains(controls.at(-1).node) &&
             !row.matches('button, [role="button"], a') &&
             !row.querySelector('[data-testid="tweetText"], [data-testid="tweetPhoto"], [data-testid="quoteTweet"], [data-testid="reply"], [data-engagement-action]')) {
-          let slot = first.node;
-          while (slot.parentElement !== row) slot = slot.parentElement;
-          attachToolbar(row, slot, button, selectBtn);
-          return true;
+          const rowControls = controls.filter(c => row.contains(c.node));
+          const firstInRow = rowControls[0]?.node || anchor.node;
+          let slot = firstInRow;
+          while (slot.parentElement && slot.parentElement !== row) slot = slot.parentElement;
+          if (slot.parentElement === row) {
+            attachToolbar(row, slot, button, selectBtn);
+            return true;
+          }
         }
       }
       // Single-control comment headers (e.g., only caret "..." without Grok) wrap
       // the button in a column-flex View. Convert that wrapper into a row toolbar
       // instead of falling back to absolute floating coordinates.
-      if (controls.length === 1) {
-        const singleWrap = first.node.parentElement;
-        if (singleWrap && singleWrap !== article && !singleWrap.contains(author) &&
-            !singleWrap.matches('button, [role="button"], a') &&
-            !singleWrap.querySelector('[data-testid="tweetText"], [data-testid="tweetPhoto"], [data-testid="quoteTweet"], [data-testid="reply"], [data-engagement-action]')) {
-          attachToolbar(singleWrap, first.node, button, selectBtn);
-          return true;
-        }
+      const singleWrap = anchor.node.parentElement;
+      if (singleWrap && singleWrap !== article && !singleWrap.contains(author) &&
+          !singleWrap.matches('button, [role="button"], a') &&
+          !singleWrap.querySelector('[data-testid="tweetText"], [data-testid="tweetPhoto"], [data-testid="quoteTweet"], [data-testid="reply"], [data-engagement-action]')) {
+        attachToolbar(singleWrap, anchor.node, button, selectBtn);
+        return true;
       }
     }
 
     // Keep a top-right button even while native actions are absent or use a
     // different layout. Never fall back to the bottom interaction bar.
-    const box = article.getBoundingClientRect();
+    const first = controls[0];
+    const box = articleBox;
     if (button._xsToolbar) {
       delete button._xsToolbar.dataset.xsToolbar;
       button._xsToolbar = null;
@@ -613,6 +678,8 @@
   }
 
   async function collectAssets(article, cleanup) {
+    const tailNoise = findPostTailNoiseNodes(article);
+    const isTailNoise = node => tailNoise.some(n => n === node || n.contains(node));
     const nodes = [article, ...article.querySelectorAll('*')];
     const entries = [];
     const assets = new Map();
@@ -624,6 +691,7 @@
     // X avatars use several overlapping circular layers (legacy) or .x-avatar wrappers (new x-web).
     // Flatten those layers in the capture clone so html2canvas renders crisp rounded avatars.
     for (const root of article.querySelectorAll('[data-testid="Tweet-User-Avatar"], [data-testid^="UserAvatar-Container-"], .x-avatar')) {
+      if (isTailNoise(root)) continue;
       const img = root.querySelector('img');
       if (!img || !img.clientWidth || !img.clientHeight || !imageSource(img)) continue;
       const isNewXAvatar = root.classList.contains('x-avatar');
@@ -665,7 +733,7 @@
     const pendingVideoMarkers = [];
     for (let index = 0; index < nodes.length; index++) {
       const node = nodes[index];
-      if (node.closest('[data-xs-export], [data-xs-select]')) continue;
+      if (node.closest('[data-xs-export], [data-xs-select]') || isTailNoise(node)) continue;
       const computed = getComputedStyle(node);
       if (computed.display === 'none' || computed.visibility === 'hidden' ||
           !node.getClientRects().length) continue;
@@ -1063,6 +1131,8 @@
             use.replaceWith(frag);
           }
         });
+        // Strip any trailing logged-in UI inside <article> (sort bar, inline reply composer & user avatar).
+        findPostTailNoiseNodes(clone).forEach(node => node.remove());
         clone.querySelectorAll('[data-xs-export], [data-xs-select], [data-testid="caret"], [data-testid="videoControls"], [data-testid="videoPlayerControls"], button[aria-label*="Grok"], [role="button"][aria-label*="Grok"]').forEach(node => node.remove());
         // Remove new x-web header menu triggers (More / Grok) without touching bottom engagement buttons.
         clone.querySelectorAll('button[data-slot="xds-menu-trigger"]').forEach(btn => {
