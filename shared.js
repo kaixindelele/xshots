@@ -51,12 +51,20 @@
       if (url.protocol !== 'https:' || !isXHost(url.hostname)) {
         return null;
       }
-      const match = url.pathname.match(/^\/([a-zA-Z0-9_]{1,15})\/status\/(\d+)(?:\/|$)/);
-      if (!match) return null;
+      const match = url.pathname.match(/^\/([a-zA-Z0-9_]{1,15})\/status(?:es)?\/(\d+)(?:\/|$)/);
+      if (match) {
+        return {
+          username: match[1],
+          id: match[2],
+          url: `https://x.com/${match[1]}/status/${match[2]}`
+        };
+      }
+      const webMatch = url.pathname.match(/^\/i\/(?:web\/)?status(?:es)?\/(\d+)(?:\/|$)/);
+      if (!webMatch) return null;
       return {
-        username: match[1],
-        id: match[2],
-        url: `https://x.com/${match[1]}/status/${match[2]}`
+        username: 'i',
+        id: webMatch[1],
+        url: `https://x.com/i/status/${webMatch[1]}`
       };
     } catch {
       return null;

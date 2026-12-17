@@ -18,7 +18,7 @@
 
 ## 安装方式（无需构建）
 
-1. 下载本项目源码（或解压 `dist/Xshots-1.2.0.zip` 到固定目录）。
+1. 下载本项目源码（或解压 `dist/Xshots-1.3.0.zip` 到固定目录）。
 2. 在 Chrome / Edge / Brave 地址栏打开 `chrome://extensions`，开启右上角 **开发者模式**。
 3. 点击 **加载已解压的扩展程序**，选择包含 `manifest.json` 的 `Xshots` 文件夹。
 4. 打开或刷新 `x.com` / `zhihu.com` 页面即可使用。
@@ -36,13 +36,13 @@ Xshots/
 ├── offscreen.html/js   # 后台剪贴板 PNG 写入
 ├── popup.html/css/js   # 自适应双站点的统一设置与预览面板
 ├── icons/              # 扩展图标
-├── vendor/             # 本地打包的 html2canvas 1.4.1 (MIT)
+├── vendor/             # 本地打包的 html2canvas 1.4.1 (MIT，含现代 CSS 颜色函数兼容补丁)
 └── scripts/pack.ps1    # 一键打包发布 ZIP 脚本
 ```
 
 ## 打包发布
 
-在 PowerShell 中运行以下命令，即可生成干净安装包 `dist/Xshots-1.2.0.zip`：
+在 PowerShell 中运行以下命令，即可生成干净安装包 `dist/Xshots-1.3.0.zip`：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/pack.ps1

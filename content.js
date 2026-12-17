@@ -3,7 +3,63 @@
   if (globalThis.__xshotsLoaded) return;
   globalThis.__xshotsLoaded = true;
   const { normalizeSettings, parsePostUrl, captureScale } = globalThis.Xshots;
-  const TWEET = 'article[data-testid="tweet"]';
+  const LEGACY_TWEET = 'article[data-testid="tweet"]';
+
+  function isTweetArticle(node) {
+    if (!node || node.tagName !== 'ARTICLE') return false;
+    if (node.getAttribute('data-testid') === 'tweet') return true;
+    const firstClass = typeof node.firstElementChild?.className === 'string'
+      ? node.firstElementChild.className : '';
+    if (firstClass.includes('@container/post')) return true;
+    return Boolean(
+      node.querySelector('[data-post-avatar], [data-engagement-action], [data-anchor-to-hovered-child]') ||
+      (node.querySelector('a[href*="/status/"]') && node.querySelector('img'))
+    );
+  }
+
+  function closestTweet(node) {
+    let cur = node?.nodeType === 1 ? node : node?.parentElement;
+    while (cur) {
+      if (cur.tagName === 'ARTICLE' && isTweetArticle(cur)) return cur;
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+
+  function queryTweets(root = document) {
+    const legacy = root.querySelectorAll(LEGACY_TWEET);
+    if (legacy.length) return [...legacy];
+    const out = [];
+    for (const art of root.querySelectorAll('article')) {
+      if (!isTweetArticle(art)) continue;
+      if (closestTweet(art.parentElement)) continue;
+      out.push(art);
+    }
+    return out;
+  }
+
+  function findAuthorBlock(article) {
+    return ownElements(article, '[data-testid="User-Name"]')[0] ||
+      ownElements(article, '[data-anchor-to-hovered-child]')[0] ||
+      ownElements(article, '[data-post-avatar]')[0]?.parentElement?.nextElementSibling?.firstElementChild?.firstElementChild ||
+      null;
+  }
+
+  function findPhotoContainers(root) {
+    const legacy = [...root.querySelectorAll('[data-testid="tweetPhoto"]')];
+    if (legacy.length) return legacy;
+    const seen = new Set();
+    const out = [];
+    for (const a of root.querySelectorAll('a[href*="/photo/"]')) {
+      const box = a.parentElement;
+      if (!box || seen.has(box)) continue;
+      const img = box.querySelector('img[src*="pbs.twimg.com/media/"], img[data-xs-asset]');
+      if (!img) continue;
+      seen.add(box);
+      out.push(box);
+    }
+    return out;
+  }
   const FRAME_PADDING = 44;
   const ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 5 10 3h4l1.5 2H20a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><circle cx="12" cy="12.5" r="4" stroke="currentColor" stroke-width="1.7"/></svg>';
   const SELECT_ICON = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.5v9M3.5 8h9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
@@ -80,9 +136,10 @@
       article._xsKey = post.url;
       return post.url;
     }
-    const author = ownElements(article, '[data-testid="User-Name"]')[0]?.textContent?.trim() || '';
-    const timeAttr = ownElements(article, 'time')[0]?.getAttribute('datetime') || '';
-    const text = ownElements(article, '[data-testid="tweetText"]')[0]?.textContent?.trim()?.slice(0, 60) || '';
+    const author = findAuthorBlock(article)?.textContent?.trim() || '';
+    const timeAttr = ownElements(article, 'time')[0]?.getAttribute('datetime') ||
+      ownElements(article, 'a[id$="-time"], a[data-base-ui-tooltip-trigger][href*="/status/"]')[0]?.textContent?.trim() || '';
+    const text = (ownElements(article, '[data-testid="tweetText"]')[0] || ownElements(article, 'div[lang][dir="auto"]')[0])?.textContent?.trim()?.slice(0, 60) || '';
     if (author || timeAttr || text) {
       const key = `fallback:${author}|${timeAttr}|${text}`;
       article._xsKey = key;
@@ -145,7 +202,7 @@
     for (const entry of selectedPosts.values()) {
       if (entry.article && !entry.article.isConnected) entry.article = null;
     }
-    document.querySelectorAll(TWEET).forEach(article => {
+    queryTweets().forEach(article => {
       const entry = selectedPosts.get(getArticleKey(article));
       if (entry) {
         entry.article = article;
@@ -160,7 +217,7 @@
     const ordered = orderedSelected();
     const indexMap = new Map(ordered.map((entry, idx) => [entry.key, idx + 1]));
     document.querySelectorAll('[data-xs-select]').forEach(btn => {
-      const article = btn.closest(TWEET);
+      const article = closestTweet(btn);
       const order = article ? indexMap.get(getArticleKey(article)) : null;
       if (order) {
         const label = String(order);
@@ -274,27 +331,84 @@
   }
 
   function ownElements(article, selector) {
-    return [...article.querySelectorAll(selector)].filter(node => node.closest(TWEET) === article);
+    return [...article.querySelectorAll(selector)].filter(node => closestTweet(node) === article);
+  }
+
+  function isSubStatusHref(href) {
+    return /\/status(?:es)?\/\d+\/(?:photo|video|analytics|likes|retweets|quotes|hidden)\b/i.test(href || '');
+  }
+
+  function isInQuoteOrCard(node, article) {
+    if (!node) return false;
+    if (node.closest('[data-testid="card.wrapper"], [data-testid="quoteTweet"], div[role="link"]')) return true;
+    // In new x-web, embedded quote cards may carry a nested data-href inside the article.
+    let cur = node.parentElement;
+    while (cur && cur !== article) {
+      const dh = cur.getAttribute('data-href');
+      if (dh && parsePostUrl(dh)) return true;
+      cur = cur.parentElement;
+    }
+    return false;
   }
 
   function getPost(article) {
-    const author = ownElements(article, '[data-testid="User-Name"]')[0] || article.querySelector('[data-testid="User-Name"]');
-    for (const anchor of author?.querySelectorAll('a[href]') || []) {
+    // 1. Legacy User-Name header status link
+    const legacyAuthor = ownElements(article, '[data-testid="User-Name"]')[0];
+    for (const anchor of legacyAuthor?.querySelectorAll('a[href]') || []) {
+      const parsed = parsePostUrl(anchor.href);
+      if (parsed && !isSubStatusHref(anchor.href)) return parsed;
+    }
+
+    // 2. New x-web: parent card wrapper often holds data-href="/user/status/<id>"
+    for (let p = article.parentElement, depth = 0; p && depth < 3; p = p.parentElement, depth++) {
+      const dh = p.getAttribute('data-href');
+      if (dh) {
+        const parsed = parsePostUrl(dh);
+        if (parsed) return parsed;
+      }
+      if (p.querySelectorAll('article').length > 1) break;
+    }
+
+    // 3. Legacy <time> inside a status anchor
+    for (const time of ownElements(article, 'time')) {
+      if (isInQuoteOrCard(time, article)) continue;
+      const anchor = time.closest('a[href]');
+      const parsed = parsePostUrl(anchor?.href);
+      if (parsed && !isSubStatusHref(anchor?.href)) return parsed;
+    }
+
+    // 4. New x-web timestamp anchor: <a id="...-time" data-base-ui-tooltip-trigger="" href="/user/status/<id>">
+    const statusAnchors = ownElements(article, 'a[href*="/status/"]');
+    for (const anchor of statusAnchors) {
+      if (isInQuoteOrCard(anchor, article)) continue;
+      if (isSubStatusHref(anchor.href)) continue;
+      if (anchor.id?.endsWith('-time') || anchor.hasAttribute('data-base-ui-tooltip-trigger') || anchor.getAttribute('aria-current') === 'page') {
+        const parsed = parsePostUrl(anchor.href);
+        if (parsed) return parsed;
+      }
+    }
+    for (const anchor of statusAnchors) {
+      if (isInQuoteOrCard(anchor, article)) continue;
+      if (isSubStatusHref(anchor.href)) continue;
       const parsed = parsePostUrl(anchor.href);
       if (parsed) return parsed;
     }
-    // Detail views place the main timestamp below quoted content. Exclude quote/card wrappers
-    // (div[role="link"]), NOT the timestamp <a role="link"> anchor itself!
-    for (const time of ownElements(article, 'time')) {
-      if (time.closest('[data-testid="card.wrapper"], [data-testid="quoteTweet"], div[role="link"]')) continue;
-      const parsed = parsePostUrl(time.closest('a[href]')?.href);
+
+    // 5. Detail page focal tweet fallback
+    const route = parsePostUrl(location.href);
+    const author = findAuthorBlock(article);
+    const profilePath = author?.querySelector('a[href]')?.getAttribute('href') || '';
+    const cleanProfile = profilePath.replace(/^https:\/\/(?:www\.)?(?:x|twitter)\.com/, '').replace(/\/$/, '').toLowerCase();
+    if (route && (cleanProfile === `/${route.username.toLowerCase()}` || (article.getAttribute('role') !== 'none' && queryTweets()[0] === article))) {
+      return route;
+    }
+
+    // 6. Final fallback: accept photo/video status links belonging directly to this article
+    for (const anchor of statusAnchors) {
+      if (isInQuoteOrCard(anchor, article)) continue;
+      const parsed = parsePostUrl(anchor.href);
       if (parsed) return parsed;
     }
-    // A detail page's own focal post may have a timestamp without a status anchor.
-    const route = parsePostUrl(location.href);
-    const profilePath = author?.querySelector('a[href]')?.getAttribute('href') || '';
-    if (route && !ownElements(article, 'time').some(t => !t.closest('[data-testid="card.wrapper"], [data-testid="quoteTweet"], div[role="link"]') && t.closest('a[href]')) &&
-        profilePath.replace(/^https:\/\/(?:www\.)?(?:x|twitter)\.com/, '').replace(/\/$/, '') === `/${route.username}`) return route;
     return null;
   }
 
@@ -319,18 +433,18 @@
   }
 
   function placeExportButton(article, button, selectBtn) {
-    const author = ownElements(article, '[data-testid="User-Name"]')[0];
+    const author = findAuthorBlock(article);
     if (!author) return false;
     const authorBox = author.getBoundingClientRect();
     if (!authorBox.width || !authorBox.height) return false;
-    // X's header actions no longer always carry data-testid="caret". Find the
-    // first visible header control so the camera goes before Grok AND More.
+    // Find the first visible header control (works on both legacy X and new x-web
+    // with button[data-slot="xds-menu-trigger"]). Strictly exclude bottom engagement bar.
     const controls = ownElements(article, 'button, [role="button"], [data-testid="caret"]')
-      .filter(node => !author.contains(node) && !node.closest('[data-xs-export], [data-xs-select], [data-testid="quoteTweet"], [data-testid="card.wrapper"]'))
+      .filter(node => !author.contains(node) && !node.closest('[data-xs-export], [data-xs-select], [data-testid="quoteTweet"], [data-testid="card.wrapper"], [data-engagement-action], [role="group"]'))
       .map(node => ({ node, box: node.getBoundingClientRect() }))
       .filter(({ box }) => box.width > 0 && box.height > 0 &&
         box.left >= authorBox.left &&
-        Math.abs(box.top + box.height / 2 - (authorBox.top + Math.min(authorBox.height, 34) / 2)) <= 20)
+        Math.abs(box.top + box.height / 2 - (authorBox.top + Math.min(authorBox.height, 36) / 2)) <= 24)
       .sort((a, b) => a.box.left - b.box.left);
     const first = controls[0];
 
@@ -344,7 +458,7 @@
         if (style.display.includes('flex') && style.flexDirection === 'row' &&
             row.contains(controls.at(-1).node) &&
             !row.matches('button, [role="button"], a') &&
-            !row.querySelector('[data-testid="tweetText"], [data-testid="tweetPhoto"], [data-testid="quoteTweet"], [data-testid="reply"]')) {
+            !row.querySelector('[data-testid="tweetText"], [data-testid="tweetPhoto"], [data-testid="quoteTweet"], [data-testid="reply"], [data-engagement-action]')) {
           let slot = first.node;
           while (slot.parentElement !== row) slot = slot.parentElement;
           attachToolbar(row, slot, button, selectBtn);
@@ -358,7 +472,7 @@
         const singleWrap = first.node.parentElement;
         if (singleWrap && singleWrap !== article && !singleWrap.contains(author) &&
             !singleWrap.matches('button, [role="button"], a') &&
-            !singleWrap.querySelector('[data-testid="tweetText"], [data-testid="tweetPhoto"], [data-testid="quoteTweet"], [data-testid="reply"]')) {
+            !singleWrap.querySelector('[data-testid="tweetText"], [data-testid="tweetPhoto"], [data-testid="quoteTweet"], [data-testid="reply"], [data-engagement-action]')) {
           attachToolbar(singleWrap, first.node, button, selectBtn);
           return true;
         }
@@ -393,7 +507,7 @@
   }
 
   function addButtons(forceRelayout = false) {
-    document.querySelectorAll(TWEET).forEach(article => {
+    queryTweets().forEach(article => {
       let button = ownElements(article, '[data-xs-export]')[0];
       if (!button) {
         button = document.createElement('button');
@@ -445,14 +559,34 @@
     syncSelectionUI();
   }
 
+  let bgColorCtx;
+  function resolveOpaqueColor(raw) {
+    if (!raw || raw === 'transparent') return null;
+    if (/^rgb\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*\)$/i.test(raw)) return raw;
+    try {
+      if (!bgColorCtx) {
+        const c = document.createElement('canvas');
+        c.width = 1; c.height = 1;
+        bgColorCtx = c.getContext('2d', { willReadFrequently: true });
+      }
+      bgColorCtx.clearRect(0, 0, 1, 1);
+      bgColorCtx.fillStyle = 'rgba(0,0,0,0)';
+      bgColorCtx.fillStyle = raw;
+      bgColorCtx.fillRect(0, 0, 1, 1);
+      const d = bgColorCtx.getImageData(0, 0, 1, 1).data;
+      if (d[3] >= 250) return `rgb(${d[0]}, ${d[1]}, ${d[2]})`;
+    } catch { /* ignore */ }
+    return null;
+  }
+
   function effectiveBackground(element) {
     for (let node = element; node; node = node.parentElement) {
-      const color = getComputedStyle(node).backgroundColor;
+      const solid = resolveOpaqueColor(getComputedStyle(node).backgroundColor);
       // Ignore translucent hover overlays; using them as the render backdrop
       // composites the tint twice and creates a muddy, hard-edged card.
-      if (color && color !== 'transparent' && !/^rgba\(/.test(color)) return color;
+      if (solid) return solid;
     }
-    return '#ffffff';
+    return document.documentElement?.getAttribute('data-theme') === 'dark' ? '#000000' : '#ffffff';
   }
 
   function imageUrls(value) {
@@ -487,21 +621,24 @@
     const videoFrames = new Map();
     const avatars = [];
     const token = `xs${Date.now().toString(36)}`;
-    // X avatars use several overlapping circular layers. Flatten those layers in
-    // the capture clone so html2canvas cannot paint a misplaced white mask.
-    for (const root of article.querySelectorAll('[data-testid="Tweet-User-Avatar"], [data-testid^="UserAvatar-Container-"]')) {
+    // X avatars use several overlapping circular layers (legacy) or .x-avatar wrappers (new x-web).
+    // Flatten those layers in the capture clone so html2canvas renders crisp rounded avatars.
+    for (const root of article.querySelectorAll('[data-testid="Tweet-User-Avatar"], [data-testid^="UserAvatar-Container-"], .x-avatar')) {
       const img = root.querySelector('img');
       if (!img || !img.clientWidth || !img.clientHeight || !imageSource(img)) continue;
-      if (getComputedStyle(img).opacity !== '0' && ![...root.querySelectorAll('*')].some(node => getComputedStyle(node).backgroundImage !== 'none')) continue;
-      let surface = img;
-      let radius = getComputedStyle(img).borderTopLeftRadius;
-      for (let parent = img.parentElement; parent && root.contains(parent); parent = parent.parentElement) {
-        const box = parent.getBoundingClientRect();
-        if (Math.abs(box.width - img.clientWidth) > 4 || Math.abs(box.height - img.clientHeight) > 4) break;
-        surface = parent;
-        const value = getComputedStyle(parent).borderTopLeftRadius;
-        if (parseFloat(value) > 0) radius = value;
-        if (parent === root) break;
+      const isNewXAvatar = root.classList.contains('x-avatar');
+      if (!isNewXAvatar && getComputedStyle(img).opacity !== '0' && ![...root.querySelectorAll('*')].some(node => getComputedStyle(node).backgroundImage !== 'none')) continue;
+      let surface = isNewXAvatar ? root : img;
+      let radius = getComputedStyle(isNewXAvatar ? root : img).borderTopLeftRadius;
+      if (!isNewXAvatar) {
+        for (let parent = img.parentElement; parent && root.contains(parent); parent = parent.parentElement) {
+          const box = parent.getBoundingClientRect();
+          if (Math.abs(box.width - img.clientWidth) > 4 || Math.abs(box.height - img.clientHeight) > 4) break;
+          surface = parent;
+          const value = getComputedStyle(parent).borderTopLeftRadius;
+          if (parseFloat(value) > 0) radius = value;
+          if (parent === root) break;
+        }
       }
       const id = `${token}-avatar-${avatars.length}`;
       surface.dataset.xsAvatar = id;
@@ -514,7 +651,7 @@
     }
     const multiPhotoNodes = new Set();
     const photoGroups = new Map();
-    for (const photo of article.querySelectorAll('[data-testid="tweetPhoto"]')) {
+    for (const photo of findPhotoContainers(article)) {
       const scope = photo.closest('[data-testid="quoteTweet"]') || article;
       if (!photoGroups.has(scope)) photoGroups.set(scope, []);
       photoGroups.get(scope).push(photo);
@@ -545,8 +682,8 @@
           assets.set(entry.src, null);
           imageNodes.set(entry.src, node);
           if (!assetKinds.has(entry.src)) assetKinds.set(entry.src,
-            node.closest('[data-testid="Tweet-User-Avatar"], [data-testid^="UserAvatar-Container-"]') ? '头像' :
-            node.closest('[data-testid="User-Name"], [data-testid="tweetText"]') && entry.width <= 40 && entry.height <= 40 ? '表情' : '配图');
+            node.closest('[data-testid="Tweet-User-Avatar"], [data-testid^="UserAvatar-Container-"], .x-avatar') ? '头像' :
+            node.closest('[data-testid="User-Name"], [data-testid="tweetText"], [data-anchor-to-hovered-child]') && entry.width <= 40 && entry.height <= 40 ? '表情' : '配图');
         }
       }
       const background = computed.backgroundImage;
@@ -661,7 +798,7 @@
 
   function estimateArticleHeight(article, width, baseHeight) {
     if (!article) return baseHeight;
-    const photoImgs = [...article.querySelectorAll('[data-testid="tweetPhoto"] img')];
+    const photoImgs = findPhotoContainers(article).map(p => p.querySelector('img')).filter(Boolean);
     if (photoImgs.length < 2) return baseHeight;
     const contentWidth = Math.max(200, width - 44);
     const stackedHeight = photoImgs.reduce((sum, img) => {
@@ -697,7 +834,7 @@
   function buildMultiPhotoSlots(doc, clone, resources, decodedPhotos, fallbackWidth) {
     const entryById = new Map(resources.entries.map(entry => [entry.id, entry]));
     const groups = new Map();
-    for (const photo of clone.querySelectorAll('[data-testid="tweetPhoto"]')) {
+    for (const photo of findPhotoContainers(clone)) {
       const scope = photo.closest('[data-testid="quoteTweet"]') || clone;
       if (!groups.has(scope)) groups.set(scope, []);
       groups.get(scope).push(photo);
@@ -717,9 +854,9 @@
       let gallery = lowestCommonAncestor(photos, scope);
       while (gallery && gallery !== scope && gallery.parentElement && gallery.parentElement !== scope) {
         const parent = gallery.parentElement;
-        if (parent.querySelector('[data-testid="tweetText"], [data-testid="User-Name"], [role="group"], time')) break;
+        if (parent.querySelector('[data-testid="tweetText"], [data-testid="User-Name"], [data-anchor-to-hovered-child], [data-engagement-action], [role="group"], time')) break;
         if (scope === clone && parent.querySelector('[data-testid="quoteTweet"]')) break;
-        if (parent.querySelectorAll('[data-testid="tweetPhoto"]').length !== photos.length) break;
+        if (findPhotoContainers(parent).length !== photos.length) break;
         gallery = parent;
       }
       if (!gallery || gallery === scope) continue;
@@ -895,11 +1032,56 @@
             }
           }
         }));
+        // Expand SVG sprite <use href="#icon-..."> into inline geometry so html2canvas
+        // renders verified badges and action icons faithfully on new x-web.
+        clone.querySelectorAll('svg').forEach(svg => {
+          const uses = [...svg.querySelectorAll('use')];
+          if (!uses.length) return;
+          const svgBox = svg.getBoundingClientRect();
+          const svgStyle = doc.defaultView?.getComputedStyle(svg);
+          const pxW = Math.round(svgBox.width) || parseFloat(svgStyle?.width) || 0;
+          const pxH = Math.round(svgBox.height) || parseFloat(svgStyle?.height) || 0;
+          if (pxW > 0 && pxH > 0) {
+            svg.setAttribute('width', String(pxW));
+            svg.setAttribute('height', String(pxH));
+          }
+          if (svgStyle?.color && svg.getAttribute('fill') === 'currentColor') {
+            svg.setAttribute('fill', svgStyle.color);
+          }
+          for (const use of uses) {
+            const href = use.getAttribute('href') || use.getAttribute('xlink:href') || '';
+            if (!href.startsWith('#')) continue;
+            const symbol = document.getElementById(href.slice(1));
+            if (!symbol) continue;
+            if (!svg.getAttribute('viewBox') && symbol.getAttribute('viewBox')) {
+              svg.setAttribute('viewBox', symbol.getAttribute('viewBox'));
+            }
+            const frag = doc.createDocumentFragment();
+            for (const child of symbol.childNodes) {
+              frag.append(doc.importNode(child, true));
+            }
+            use.replaceWith(frag);
+          }
+        });
         clone.querySelectorAll('[data-xs-export], [data-xs-select], [data-testid="caret"], [data-testid="videoControls"], [data-testid="videoPlayerControls"], button[aria-label*="Grok"], [role="button"][aria-label*="Grok"]').forEach(node => node.remove());
+        // Remove new x-web header menu triggers (More / Grok) without touching bottom engagement buttons.
+        clone.querySelectorAll('button[data-slot="xds-menu-trigger"]').forEach(btn => {
+          if (!btn.closest('[data-engagement-action], [role="group"]')) btn.remove();
+        });
         clone.querySelectorAll('[data-xs-toolbar]').forEach(node => delete node.dataset.xsToolbar);
         if (!settings.showMetrics) {
-          const group = clone.querySelector('[data-testid="reply"]')?.closest('[role="group"]');
-          group?.remove();
+          const legacyGroup = clone.querySelector('[data-testid="reply"]')?.closest('[role="group"]');
+          legacyGroup?.remove();
+          clone.querySelectorAll('[data-engagement-action="reply"]').forEach(el => {
+            const grp = el.closest('[role="group"]');
+            if (grp) {
+              const wrap = grp.parentElement;
+              grp.remove();
+              if (wrap && wrap !== clone && !wrap.textContent.trim() && !wrap.querySelector('img, svg, canvas')) {
+                wrap.remove();
+              }
+            }
+          });
           clone.querySelectorAll('a[href$="/analytics"]').forEach(node => node.remove());
         }
         const stage = doc.createElement('div');
@@ -925,7 +1107,7 @@
         doc.body.replaceChildren(stage);
         doc.body.style.cssText = `margin:0;padding:0;overflow:visible;background:${background};`;
         const style = doc.createElement('style');
-        style.textContent = '[data-xs-stage] * {animation:none!important;transition:none!important;caret-color:transparent!important;} [data-xs-stage] [data-testid="tweetPhoto"], [data-xs-stage] [data-testid="card.wrapper"], [data-xs-stage] [data-testid="quoteTweet"] {max-width:100%!important;overflow:hidden!important;} [data-xs-stage] [role="group"] {max-width:100%!important;box-sizing:border-box!important;}';
+        style.textContent = '[data-xs-stage] * {animation:none!important;transition:none!important;caret-color:transparent!important;} [data-xs-stage] .x-engagement-pill::before {background:transparent!important;} [data-xs-stage] .x-engagement-pill, [data-xs-stage] .x-engagement-pill > span, [data-xs-stage] .x-animated-count-visual {overflow:visible!important;line-height:1.35!important;} [data-xs-stage] [data-anchor-to-hovered-child] .truncate, [data-xs-stage] [data-anchor-to-hovered-child] .line-clamp-1 {overflow:visible!important;-webkit-line-clamp:unset!important;line-height:1.35!important;} [data-xs-stage] [data-testid="tweetPhoto"], [data-xs-stage] [data-testid="card.wrapper"], [data-xs-stage] [data-testid="quoteTweet"] {max-width:100%!important;overflow:hidden!important;} [data-xs-stage] [role="group"] {max-width:100%!important;box-sizing:border-box!important;}';
         doc.head.append(style);
         // Mount placeholder slots after stage layout is active so getBoundingClientRect is exact.
         photoSlots = buildMultiPhotoSlots(doc, clone, resources, decodedPhotos, width - articlePadding.left - articlePadding.right);
@@ -1345,13 +1527,13 @@
 
   function articleHasVideo(article) {
     if (!article) return false;
-    if (article.querySelector('video, [data-testid="videoPlayer"], [data-testid="videoComponent"]')) return true;
+    if (article.querySelector('video, [data-testid="videoPlayer"], [data-testid="videoComponent"], [aria-label="Video"], img[src*="video_thumb"], img[src*="amplify_video_thumb"], img[src*="ext_tw_video_thumb"], img[src*="tweet_video_thumb"]')) return true;
     const post = getPost(article);
     return Boolean(post && videoStore.has(post.id));
   }
 
   function visiblePost() {
-    return [...document.querySelectorAll(TWEET)].map(article => {
+    return queryTweets().map(article => {
       const rect = article.getBoundingClientRect();
       const visible = Math.max(0, Math.min(rect.bottom, innerHeight) - Math.max(rect.top, 0));
       return { article, score: visible && rect.right > 0 && rect.left < innerWidth ? visible / Math.min(rect.height, innerHeight) - Math.abs(rect.top) / 100000 : 0 };
@@ -1360,7 +1542,7 @@
 
   function findVideoTarget() {
     const statusPost = parsePostUrl(location.href);
-    const tweets = [...document.querySelectorAll(TWEET)];
+    const tweets = queryTweets();
 
     // 1. On a tweet detail page, prefer the primary status tweet if it has a video.
     if (statusPost) {
@@ -1438,7 +1620,7 @@
       const vt = findVideoTarget();
       respond({
         ok: true,
-        count: document.querySelectorAll(TWEET).length,
+        count: queryTweets().length,
         selectedCount: selectedPosts.size,
         busy,
         hasVideo: Boolean(vt.hasVideo),
