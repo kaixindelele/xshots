@@ -88,20 +88,84 @@
     return [...noise];
   }
 
-  function findPhotoContainers(root) {
-    const legacy = [...root.querySelectorAll('[data-testid="tweetPhoto"]')];
-    if (legacy.length) return legacy;
-    const seen = new Set();
+  function isTweetPhotoImg(img) {
+    if (!img || img.tagName !== 'IMG') return false;
+    if (img.closest('[data-xs-export], [data-xs-select], [data-testid="Tweet-User-Avatar"], [data-testid^="UserAvatar-Container-"], .x-avatar')) {
+      return false;
+    }
+    const src = imageSource(img);
+    if (src && /^https:\/\/pbs\.twimg\.com\/media\//i.test(src)) return true;
+    const photoWrap = img.closest('[data-testid="tweetPhoto"]');
+    if (photoWrap && !photoWrap.querySelector('video, [data-xs-video]')) return true;
+    return false;
+  }
+
+  function findPhotoScope(node, root) {
+    const legacyQuote = node.closest('[data-testid="quoteTweet"]');
+    if (legacyQuote && root.contains(legacyQuote) && legacyQuote !== root) return legacyQuote;
+    let cur = node.parentElement;
+    while (cur && cur !== root) {
+      if (cur.tagName === 'ARTICLE') return cur;
+      const dh = cur.getAttribute('data-href');
+      if (dh && parsePostUrl(dh)) return cur;
+      cur = cur.parentElement;
+    }
+    return root;
+  }
+
+  function findTweetPhotoImages(root, isExcluded = null) {
+    const marked = [...root.querySelectorAll('img[data-xs-media-photo="1"]')];
+    if (marked.length) return marked;
     const out = [];
-    for (const a of root.querySelectorAll('a[href*="/photo/"]')) {
-      const box = a.parentElement;
-      if (!box || seen.has(box)) continue;
-      const img = box.querySelector('img[src*="pbs.twimg.com/media/"], img[data-xs-asset]');
-      if (!img) continue;
-      seen.add(box);
-      out.push(box);
+    for (const img of root.querySelectorAll('img')) {
+      if (isExcluded && isExcluded(img)) continue;
+      if (!isTweetPhotoImg(img)) continue;
+      if (img.closest('[data-testid="videoPlayer"], [data-testid="videoComponent"], [aria-label="Video"]')) continue;
+      out.push(img);
     }
     return out;
+  }
+
+  function highResMediaUrl(url) {
+    if (typeof url !== 'string' || !/^https:\/\/pbs\.twimg\.com\/media\//i.test(url)) return url;
+    try {
+      const parsed = new URL(url);
+      if (parsed.searchParams.has('name')) {
+        const name = (parsed.searchParams.get('name') || '').toLowerCase();
+        if (name !== 'orig' && name !== 'large' && name !== '4096x4096') {
+          parsed.searchParams.set('name', 'large');
+        }
+        return parsed.href;
+      }
+      if (/:(?:small|medium|thumb|360x360|240x240|900x900)$/i.test(parsed.pathname)) {
+        parsed.pathname = parsed.pathname.replace(/:[^:]+$/, ':large');
+        return parsed.href;
+      }
+    } catch { /* keep original */ }
+    return url;
+  }
+
+  function hasNonPhotoContent(container, groupImgs) {
+    if (container.querySelector('[data-testid="tweetText"], [data-testid="User-Name"], [data-anchor-to-hovered-child], [data-post-avatar], [data-engagement-action], [role="group"], time, [data-testid="quoteTweet"], [data-base-ui-tooltip-trigger], video, [data-xs-video]')) {
+      return true;
+    }
+    const imgSet = new Set(groupImgs);
+    for (const img of container.querySelectorAll('img')) {
+      if (!imgSet.has(img)) return true;
+    }
+    // Stop before swallowing any visible tweet text or timestamp text outside photo overlays / sr-only / ALT badges.
+    const walker = (container.ownerDocument || document).createTreeWalker(container, NodeFilter.SHOW_TEXT);
+    let textNode;
+    while ((textNode = walker.nextNode())) {
+      const txt = textNode.nodeValue?.trim();
+      if (!txt) continue;
+      const parent = textNode.parentElement;
+      if (!parent) continue;
+      if (parent.closest('.sr-only, a[href*="/photo/"], button, [role="button"]')) continue;
+      if (/^(?:ALT|GIF|\+\d+)$/i.test(txt)) continue;
+      return true;
+    }
+    return false;
   }
   const FRAME_PADDING = 44;
   const ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 5 10 3h4l1.5 2H20a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><circle cx="12" cy="12.5" r="4" stroke="currentColor" stroke-width="1.7"/></svg>';
@@ -719,18 +783,24 @@
     }
     const multiPhotoNodes = new Set();
     const photoGroups = new Map();
-    for (const photo of findPhotoContainers(article)) {
-      const scope = photo.closest('[data-testid="quoteTweet"]') || article;
+    const mediaPhotos = findTweetPhotoImages(article, isTailNoise);
+    for (const img of mediaPhotos) {
+      const scope = findPhotoScope(img, article);
       if (!photoGroups.has(scope)) photoGroups.set(scope, []);
-      photoGroups.get(scope).push(photo);
+      photoGroups.get(scope).push(img);
     }
     for (const photos of photoGroups.values()) {
-      if (photos.length >= 2 && !photos.some(p => p.querySelector('video'))) {
-        photos.forEach(p => { const img = p.querySelector('img'); if (img) multiPhotoNodes.add(img); });
+      if (photos.length >= 2) {
+        photos.forEach(img => {
+          multiPhotoNodes.add(img);
+          img.dataset.xsMediaPhoto = '1';
+          cleanup.push(() => { if (img.dataset.xsMediaPhoto === '1') delete img.dataset.xsMediaPhoto; });
+        });
       }
     }
     const pendingAssetMarks = [];
     const pendingVideoMarkers = [];
+    const fallbackSrcByAsset = new Map();
     for (let index = 0; index < nodes.length; index++) {
       const node = nodes[index];
       if (node.closest('[data-xs-export], [data-xs-select]') || isTailNoise(node)) continue;
@@ -740,13 +810,17 @@
       const entry = { id: `${token}-${index}` };
       if (node instanceof HTMLImageElement) {
         const rect = node.getBoundingClientRect();
-        entry.src = imageSource(node);
+        const rawSrc = imageSource(node);
+        const isMultiPhoto = multiPhotoNodes.has(node);
+        const targetSrc = isMultiPhoto ? highResMediaUrl(rawSrc) : rawSrc;
+        entry.src = targetSrc;
         entry.fit = computed.objectFit;
         entry.objectPosition = computed.objectPosition;
         entry.width = node.clientWidth || Math.round(rect.width);
         entry.height = node.clientHeight || Math.round(rect.height);
-        if (multiPhotoNodes.has(node)) entry.skipFit = true;
+        if (isMultiPhoto) entry.skipFit = true;
         if (entry.src) {
+          if (targetSrc !== rawSrc && rawSrc) fallbackSrcByAsset.set(targetSrc, rawSrc);
           assets.set(entry.src, null);
           imageNodes.set(entry.src, node);
           if (!assetKinds.has(entry.src)) assetKinds.set(entry.src,
@@ -820,6 +894,14 @@
           const dataUrl = await fetchRemoteAsset(url);
           assets.set(url, dataUrl);
         } catch (error) {
+          const fallbackUrl = fallbackSrcByAsset.get(url);
+          if (fallbackUrl && fallbackUrl !== url) {
+            try {
+              const fbDataUrl = await fetchRemoteAsset(fallbackUrl);
+              assets.set(url, fbDataUrl);
+              continue;
+            } catch { /* fall through to cached / error */ }
+          }
           // A displayed, origin-clean image can still be copied when the CDN
           // refetch fails. Do not bypass CORS or silently omit visible assets.
           const cached = readableImage(img);
@@ -866,7 +948,7 @@
 
   function estimateArticleHeight(article, width, baseHeight) {
     if (!article) return baseHeight;
-    const photoImgs = findPhotoContainers(article).map(p => p.querySelector('img')).filter(Boolean);
+    const photoImgs = findTweetPhotoImages(article);
     if (photoImgs.length < 2) return baseHeight;
     const contentWidth = Math.max(200, width - 44);
     const stackedHeight = photoImgs.reduce((sum, img) => {
@@ -902,32 +984,41 @@
   function buildMultiPhotoSlots(doc, clone, resources, decodedPhotos, fallbackWidth) {
     const entryById = new Map(resources.entries.map(entry => [entry.id, entry]));
     const groups = new Map();
-    for (const photo of findPhotoContainers(clone)) {
-      const scope = photo.closest('[data-testid="quoteTweet"]') || clone;
+    for (const img of findTweetPhotoImages(clone)) {
+      const scope = findPhotoScope(img, clone);
       if (!groups.has(scope)) groups.set(scope, []);
-      groups.get(scope).push(photo);
+      groups.get(scope).push(img);
     }
     const slots = [];
-    for (const [scope, photos] of groups) {
-      if (photos.length < 2) continue;
-      if (photos.some(photo => photo.querySelector('video, [data-xs-video]'))) continue;
-      const items = photos.map(photo => {
-        const img = photo.querySelector('img[data-xs-asset]') || photo.querySelector('img');
+    for (const [scope, photoImgs] of groups) {
+      if (photoImgs.length < 2) continue;
+      const items = photoImgs.map(img => {
         const entry = img?.dataset?.xsAsset ? entryById.get(img.dataset.xsAsset) : null;
         const src = (entry?.src && resources.assets.get(entry.src)) || (img ? imageSource(img) : '');
         const decoded = src ? decodedPhotos.get(src) : null;
-        return decoded ? { decoded } : null;
+        return decoded ? { img, decoded } : null;
       }).filter(Boolean);
       if (items.length < 2) continue;
-      let gallery = lowestCommonAncestor(photos, scope);
+
+      let gallery = lowestCommonAncestor(items.map(i => i.img), scope);
       while (gallery && gallery !== scope && gallery.parentElement && gallery.parentElement !== scope) {
         const parent = gallery.parentElement;
-        if (parent.querySelector('[data-testid="tweetText"], [data-testid="User-Name"], [data-anchor-to-hovered-child], [data-engagement-action], [role="group"], time')) break;
-        if (scope === clone && parent.querySelector('[data-testid="quoteTweet"]')) break;
-        if (findPhotoContainers(parent).length !== photos.length) break;
+        if (hasNonPhotoContent(parent, photoImgs)) break;
         gallery = parent;
       }
       if (!gallery || gallery === scope) continue;
+
+      // Unlock any enclosing wrapper between gallery and clone that constrains height/aspect-ratio.
+      for (let anc = gallery.parentElement; anc && anc !== clone; anc = anc.parentElement) {
+        const st = doc.defaultView?.getComputedStyle(anc);
+        if (st && (st.aspectRatio && st.aspectRatio !== 'auto')) {
+          anc.style.setProperty('aspect-ratio', 'auto', 'important');
+          anc.style.setProperty('height', 'auto', 'important');
+          anc.style.setProperty('max-height', 'none', 'important');
+          anc.style.setProperty('overflow', 'visible', 'important');
+        }
+      }
+
       const galleryWidth = Math.round(gallery.getBoundingClientRect().width) || fallbackWidth;
       const stack = doc.createElement('div');
       stack.dataset.xsPhotoStack = '';
@@ -941,6 +1032,7 @@
         stack.append(slotEl);
         slots.push({ id: slotId, decoded: item.decoded, x: 0, y: 0, w: 0, h: 0 });
       }
+      gallery.dataset.xsPhotoGallery = '';
       gallery.replaceChildren(stack);
       for (const [key, value] of Object.entries({
         position: 'relative',
@@ -980,7 +1072,7 @@
     if (width < 100 || baseHeight < 30) throw new Error('帖子还未显示完整，请加载后重试。');
     const height = estimateArticleHeight(article, width, baseHeight);
     const padding = settings.background === 'plain' ? 0 : FRAME_PADDING;
-    const scale = forcedScale || captureScale(width + padding * 2, height + padding * 2 + 48, settings.scale);
+    let scale = forcedScale || captureScale(width + padding * 2, height + padding * 2 + 48, settings.scale);
     const background = effectiveBackground(article);
     const articleStyle = getComputedStyle(article);
     const color = articleStyle.color;
@@ -998,12 +1090,25 @@
     if (!article.isConnected) throw new Error('帖子已移出页面，请滚动回这条帖子后重试。');
     // Decode multi-photo stack images directly to ImageBitmap off-DOM so html2canvas
     // never has to parse, clone, re-decode, or paint giant full-res photos.
+    const multiPhotoEntries = resources.entries.filter(e => e.skipFit && e.src);
     const multiPhotoSrcs = [...new Set(
-      resources.entries.filter(e => e.skipFit && e.src).map(e => resources.assets.get(e.src)).filter(Boolean)
+      multiPhotoEntries.map(e => resources.assets.get(e.src)).filter(Boolean)
     )];
     await Promise.all(multiPhotoSrcs.map(async dataUrl => {
       decodedPhotos.set(dataUrl, await decodePhotoSource(dataUrl));
     }));
+    // Re-check scale against true decoded full-aspect stacked height so tall portrait
+    // multi-photo tweets never exceed canvas limits.
+    if (!forcedScale && multiPhotoEntries.length >= 2) {
+      const contentW = Math.max(200, width - articlePadding.left - articlePadding.right);
+      const exactStackedH = multiPhotoEntries.reduce((sum, e) => {
+        const d = decodedPhotos.get(resources.assets.get(e.src));
+        const ratio = d && d.width ? d.height / d.width : 0.75;
+        return sum + Math.round(contentW * ratio) + 10;
+      }, 0);
+      const exactTotalH = Math.max(baseHeight, baseHeight + exactStackedH);
+      scale = Math.min(scale, captureScale(width + padding * 2, exactTotalH + padding * 2 + 48, settings.scale));
+    }
     let photoSlots = [];
     const canvas = await html2canvas(article, {
       backgroundColor: background,
@@ -1175,9 +1280,10 @@
         clone.style.setProperty('box-sizing', 'border-box', 'important');
         stage.append(clone);
         doc.body.replaceChildren(stage);
-        doc.body.style.cssText = `margin:0;padding:0;overflow:visible;background:${background};`;
+        doc.documentElement.style.cssText = `margin:0;padding:0;height:auto;overflow:visible;background:${background};`;
+        doc.body.style.cssText = `margin:0;padding:0;height:auto;overflow:visible;background:${background};`;
         const style = doc.createElement('style');
-        style.textContent = '[data-xs-stage] * {animation:none!important;transition:none!important;caret-color:transparent!important;} [data-xs-stage] .x-engagement-pill::before {background:transparent!important;} [data-xs-stage] .x-engagement-pill, [data-xs-stage] .x-engagement-pill > span, [data-xs-stage] .x-animated-count-visual {overflow:visible!important;line-height:1.35!important;} [data-xs-stage] [data-anchor-to-hovered-child] .truncate, [data-xs-stage] [data-anchor-to-hovered-child] .line-clamp-1 {overflow:visible!important;-webkit-line-clamp:unset!important;line-height:1.35!important;} [data-xs-stage] [data-testid="tweetPhoto"], [data-xs-stage] [data-testid="card.wrapper"], [data-xs-stage] [data-testid="quoteTweet"] {max-width:100%!important;overflow:hidden!important;} [data-xs-stage] [role="group"] {max-width:100%!important;box-sizing:border-box!important;}';
+        style.textContent = '[data-xs-stage] * {animation:none!important;transition:none!important;caret-color:transparent!important;} [data-xs-stage] [data-xs-photo-gallery]::before, [data-xs-stage] [data-xs-photo-gallery]::after {display:none!important;content:none!important;} [data-xs-stage] .x-engagement-pill::before {background:transparent!important;} [data-xs-stage] .x-engagement-pill, [data-xs-stage] .x-engagement-pill > span, [data-xs-stage] .x-animated-count-visual {overflow:visible!important;line-height:1.35!important;} [data-xs-stage] [data-anchor-to-hovered-child] .truncate, [data-xs-stage] [data-anchor-to-hovered-child] .line-clamp-1 {overflow:visible!important;-webkit-line-clamp:unset!important;line-height:1.35!important;} [data-xs-stage] [data-testid="tweetPhoto"], [data-xs-stage] [data-testid="card.wrapper"], [data-xs-stage] [data-testid="quoteTweet"] {max-width:100%!important;overflow:hidden!important;} [data-xs-stage] [role="group"] {max-width:100%!important;box-sizing:border-box!important;}';
         doc.head.append(style);
         // Mount placeholder slots after stage layout is active so getBoundingClientRect is exact.
         photoSlots = buildMultiPhotoSlots(doc, clone, resources, decodedPhotos, width - articlePadding.left - articlePadding.right);
