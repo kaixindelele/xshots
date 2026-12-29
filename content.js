@@ -146,14 +146,22 @@
   }
 
   function hasNonPhotoContent(container, groupImgs) {
-    if (container.querySelector('[data-testid="tweetText"], [data-testid="User-Name"], [data-anchor-to-hovered-child], [data-post-avatar], [data-engagement-action], [role="group"], time, [data-testid="quoteTweet"], [data-base-ui-tooltip-trigger], video, [data-xs-video]')) {
+    if (container.querySelector('[data-testid="tweetText"], div[dir="auto"][lang], [data-testid="User-Name"], [data-anchor-to-hovered-child], [data-post-avatar], [data-engagement-action], [role="group"], time, [data-testid="quoteTweet"], video, [data-xs-video]')) {
       return true;
+    }
+    // Stop before swallowing the tweet's timestamp/status link or nested quote cards,
+    // without falsely matching photo overlay tooltip buttons (Grok Edit / ALT / Expand).
+    for (const a of container.querySelectorAll('a[href*="/status/"]')) {
+      if (!isSubStatusHref(a.href)) return true;
+    }
+    for (const el of container.querySelectorAll('[data-href]')) {
+      if (parsePostUrl(el.getAttribute('data-href'))) return true;
     }
     const imgSet = new Set(groupImgs);
     for (const img of container.querySelectorAll('img')) {
       if (!imgSet.has(img)) return true;
     }
-    // Stop before swallowing any visible tweet text or timestamp text outside photo overlays / sr-only / ALT badges.
+    // Stop before swallowing any visible tweet text or timestamp text outside photo overlays / sr-only / ALT / Grok buttons.
     const walker = (container.ownerDocument || document).createTreeWalker(container, NodeFilter.SHOW_TEXT);
     let textNode;
     while ((textNode = walker.nextNode())) {
@@ -161,8 +169,8 @@
       if (!txt) continue;
       const parent = textNode.parentElement;
       if (!parent) continue;
-      if (parent.closest('.sr-only, a[href*="/photo/"], button, [role="button"]')) continue;
-      if (/^(?:ALT|GIF|\+\d+)$/i.test(txt)) continue;
+      if (parent.closest('.sr-only, a[href*="/photo/"], button, [role="button"], [data-slot="xds-button"], [data-slot="xds-menu-trigger"]')) continue;
+      if (/^(?:ALT|GIF|\+\d+|\d+\s*\/\s*\d+)$/i.test(txt)) continue;
       return true;
     }
     return false;
@@ -725,7 +733,19 @@
   function imageSource(img) {
     // img.src resolves an empty src attribute to the page URL. That URL is not
     // an image and must never be sent to the CDN image reader.
-    return img.currentSrc || (img.getAttribute('src')?.trim() ? img.src : '');
+    const direct = img.currentSrc || (img.getAttribute('src')?.trim() ? img.src : '');
+    if (direct) return direct;
+    const srcset = img.getAttribute('srcset')?.trim();
+    if (!srcset) return '';
+    const candidates = srcset.split(',').map(part => {
+      const tokens = part.trim().split(/\s+/);
+      const url = tokens[0] || '';
+      const desc = tokens[1] || '';
+      const weight = desc.endsWith('w') ? parseFloat(desc) : desc.endsWith('x') ? parseFloat(desc) * 1000 : 1;
+      return { url, weight: Number.isFinite(weight) ? weight : 1 };
+    }).filter(c => c.url);
+    candidates.sort((a, b) => b.weight - a.weight);
+    return candidates[0]?.url || '';
   }
 
   function readableImage(img) {
@@ -808,8 +828,8 @@
       const node = nodes[index];
       if (node.closest('[data-xs-export], [data-xs-select]') || isTailNoise(node)) continue;
       const computed = getComputedStyle(node);
-      if (computed.display === 'none' || computed.visibility === 'hidden' ||
-          !node.getClientRects().length) continue;
+      const isMediaPhotoNode = node instanceof HTMLImageElement && mediaPhotoNodes.has(node);
+      if (computed.display === 'none' || (!isMediaPhotoNode && (computed.visibility === 'hidden' || !node.getClientRects().length))) continue;
       const entry = { id: `${token}-${index}` };
       if (node instanceof HTMLImageElement) {
         const rect = node.getBoundingClientRect();
@@ -955,7 +975,9 @@
     if (!photoImgs.length) return baseHeight;
     const contentWidth = Math.max(200, width - 44);
     const stackedHeight = photoImgs.reduce((sum, img) => {
-      const ratio = img.naturalWidth && img.naturalHeight ? img.naturalHeight / img.naturalWidth : 0.75;
+      const w = img.naturalWidth || Number(img.getAttribute('width')) || 0;
+      const h = img.naturalHeight || Number(img.getAttribute('height')) || 0;
+      const ratio = w > 0 && h > 0 ? h / w : 0.75;
       return sum + Math.round(contentWidth * ratio) + 10;
     }, 0);
     return Math.max(baseHeight, baseHeight + stackedHeight);
@@ -1011,18 +1033,108 @@
       }
       if (!gallery || gallery === scope) continue;
 
-      // Unlock any enclosing wrapper between gallery and clone that constrains height/aspect-ratio.
-      for (let anc = gallery.parentElement; anc && anc !== clone; anc = anc.parentElement) {
-        const st = doc.defaultView?.getComputedStyle(anc);
-        if (st && (st.aspectRatio && st.aspectRatio !== 'auto')) {
-          anc.style.setProperty('aspect-ratio', 'auto', 'important');
-          anc.style.setProperty('height', 'auto', 'important');
-          anc.style.setProperty('max-height', 'none', 'important');
-          anc.style.setProperty('overflow', 'visible', 'important');
+      // Unlock enclosing x-web carousel / aspect-ratio / height:0+padding-bottom / absolute / negative-bleed wrappers
+      // between gallery and scope so tall vertical photo stacks expand cleanly without clipping or horizontal bleed.
+      const view = doc.defaultView;
+      if (view) {
+        for (let anc = gallery.parentElement; anc && anc !== scope && anc !== clone; anc = anc.parentElement) {
+          const st = view.getComputedStyle(anc);
+          if (!st) continue;
+          const padBottom = parseFloat(st.paddingBottom) || 0;
+          const compHeight = parseFloat(st.height) || 0;
+          // Under Tailwind's border-box, `h-0` + `padding-bottom: 96%` reports computed height ~= paddingBottom.
+          const isPaddingRatioSpacer = padBottom > 20 && (
+            compHeight < 2 ||
+            Math.abs(compHeight - padBottom) <= 8 ||
+            Boolean(anc.style.paddingBottom)
+          );
+          const isAbsoluteBox = st.position === 'absolute';
+          const hasAspectLock = Boolean(st.aspectRatio && st.aspectRatio !== 'auto');
+          const hasOverflowScroll = st.overflowX === 'auto' || st.overflowX === 'scroll' || st.overflowY === 'hidden';
+          const hasMaxH = Boolean(st.maxHeight && st.maxHeight !== 'none');
+          const hasNegBleed = (parseFloat(st.marginLeft) < -2 || parseFloat(st.marginRight) < -2) &&
+            !anc.querySelector('[data-anchor-to-hovered-child], [data-post-avatar], [data-testid="User-Name"]');
+          if (isPaddingRatioSpacer) {
+            anc.style.setProperty('height', 'auto', 'important');
+            anc.style.setProperty('padding-bottom', '0', 'important');
+            anc.style.setProperty('max-height', 'none', 'important');
+            anc.style.setProperty('overflow', 'visible', 'important');
+          }
+          if (isAbsoluteBox) {
+            anc.style.setProperty('position', 'relative', 'important');
+            anc.style.setProperty('inset', 'auto', 'important');
+            anc.style.setProperty('top', 'auto', 'important');
+            anc.style.setProperty('right', 'auto', 'important');
+            anc.style.setProperty('bottom', 'auto', 'important');
+            anc.style.setProperty('left', 'auto', 'important');
+            anc.style.setProperty('width', '100%', 'important');
+            anc.style.setProperty('height', 'auto', 'important');
+            anc.style.setProperty('max-height', 'none', 'important');
+            anc.style.setProperty('overflow', 'visible', 'important');
+          }
+          if (hasNegBleed) {
+            anc.style.setProperty('margin-left', '0', 'important');
+            anc.style.setProperty('margin-right', '0', 'important');
+            anc.style.setProperty('padding-left', '0', 'important');
+            anc.style.setProperty('padding-right', '0', 'important');
+            anc.style.setProperty('width', '100%', 'important');
+            anc.style.setProperty('height', 'auto', 'important');
+          }
+          if (hasAspectLock || hasOverflowScroll || hasMaxH) {
+            anc.style.setProperty('aspect-ratio', 'auto', 'important');
+            anc.style.setProperty('height', 'auto', 'important');
+            anc.style.setProperty('min-height', '0', 'important');
+            anc.style.setProperty('max-height', 'none', 'important');
+            anc.style.setProperty('overflow', 'visible', 'important');
+          }
+          // Release fixed `h-full` / `h-0` on pure media wrappers so children dictate vertical height.
+          if (!anc.querySelector('[data-anchor-to-hovered-child], [data-post-avatar], [data-testid="User-Name"], [data-engagement-action], [role="group"]')) {
+            if (anc.classList?.contains('h-full') || anc.classList?.contains('h-0')) {
+              anc.style.setProperty('height', 'auto', 'important');
+            }
+          }
         }
       }
 
-      const galleryWidth = Math.round(gallery.getBoundingClientRect().width) || fallbackWidth;
+      gallery.dataset.xsPhotoGallery = '';
+      for (const [key, value] of Object.entries({
+        position: 'relative',
+        display: 'block',
+        width: '100%',
+        'max-width': '100%',
+        height: 'auto',
+        'min-height': '0',
+        'max-height': 'none',
+        'margin-left': '0',
+        'margin-right': '0',
+        padding: '0',
+        'padding-bottom': '0',
+        'aspect-ratio': 'auto',
+        overflow: 'visible',
+        'border-radius': '0',
+        border: '0'
+      })) {
+        gallery.style.setProperty(key, value, 'important');
+      }
+
+      // Match the exact body text column width so every photo scales proportionally to the text width
+      // without carousel bleed overflow or single-photo max-height shrinking.
+      const ownTextNode = [...scope.querySelectorAll('div[dir="auto"][lang], [data-testid="tweetText"]')]
+        .find(el => findPhotoScope(el, clone) === scope);
+      const textRectW = ownTextNode ? Math.round(ownTextNode.getBoundingClientRect().width) : 0;
+      const rawGalleryW = Math.round(gallery.getBoundingClientRect().width);
+      const scopeStyle = view?.getComputedStyle(scope);
+      const scopeInnerW = Math.round(
+        scope.getBoundingClientRect().width -
+        (parseFloat(scopeStyle?.paddingLeft) || 0) -
+        (parseFloat(scopeStyle?.paddingRight) || 0)
+      ) || fallbackWidth;
+      const maxAllowedW = Math.min(fallbackWidth, scopeInnerW || fallbackWidth);
+      const galleryWidth = Math.min(
+        maxAllowedW,
+        Math.max(rawGalleryW, textRectW >= 160 ? textRectW : 0)
+      ) || maxAllowedW;
+
       const stack = doc.createElement('div');
       stack.dataset.xsPhotoStack = '';
       stack.style.cssText = 'display:flex;flex-direction:column;gap:10px;width:100%;margin:0;padding:0;';
@@ -1038,23 +1150,7 @@
         stack.append(slotEl);
         slots.push({ id: slotId, decoded: item.decoded, x: 0, y: 0, w: 0, h: 0 });
       }
-      gallery.dataset.xsPhotoGallery = '';
       gallery.replaceChildren(stack);
-      for (const [key, value] of Object.entries({
-        position: 'relative',
-        display: 'block',
-        width: '100%',
-        height: 'auto',
-        'min-height': '0',
-        'max-height': 'none',
-        'padding-bottom': '0',
-        'aspect-ratio': 'auto',
-        overflow: 'visible',
-        'border-radius': '0',
-        border: '0'
-      })) {
-        gallery.style.setProperty(key, value, 'important');
-      }
     }
     if (slots.length) {
       const cloneRect = clone.getBoundingClientRect();
