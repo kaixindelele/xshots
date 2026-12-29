@@ -781,7 +781,7 @@
       assetKinds.set(src, '头像');
       avatars.push({ id, src, width: img.clientWidth, height: img.clientHeight, radius, fit: 'cover', objectPosition: '50% 50%' });
     }
-    const multiPhotoNodes = new Set();
+    const mediaPhotoNodes = new Set();
     const photoGroups = new Map();
     const mediaPhotos = findTweetPhotoImages(article, isTailNoise);
     for (const img of mediaPhotos) {
@@ -789,10 +789,13 @@
       if (!photoGroups.has(scope)) photoGroups.set(scope, []);
       photoGroups.get(scope).push(img);
     }
+    // Route ALL tweet photos (both single photo AND 2-4 multi-photo galleries) through the
+    // direct uncropped high-res ImageBitmap compositor so neither tall/wide single photos
+    // nor multi-photo grids can ever be cropped or zoomed by x-web containers or snapshots.
     for (const photos of photoGroups.values()) {
-      if (photos.length >= 2) {
+      if (photos.length >= 1) {
         photos.forEach(img => {
-          multiPhotoNodes.add(img);
+          mediaPhotoNodes.add(img);
           img.dataset.xsMediaPhoto = '1';
           cleanup.push(() => { if (img.dataset.xsMediaPhoto === '1') delete img.dataset.xsMediaPhoto; });
         });
@@ -811,14 +814,14 @@
       if (node instanceof HTMLImageElement) {
         const rect = node.getBoundingClientRect();
         const rawSrc = imageSource(node);
-        const isMultiPhoto = multiPhotoNodes.has(node);
-        const targetSrc = isMultiPhoto ? highResMediaUrl(rawSrc) : rawSrc;
+        const isMediaPhoto = mediaPhotoNodes.has(node);
+        const targetSrc = isMediaPhoto ? highResMediaUrl(rawSrc) : rawSrc;
         entry.src = targetSrc;
         entry.fit = computed.objectFit;
         entry.objectPosition = computed.objectPosition;
         entry.width = node.clientWidth || Math.round(rect.width);
         entry.height = node.clientHeight || Math.round(rect.height);
-        if (isMultiPhoto) entry.skipFit = true;
+        if (isMediaPhoto) entry.skipFit = true;
         if (entry.src) {
           if (targetSrc !== rawSrc && rawSrc) fallbackSrcByAsset.set(targetSrc, rawSrc);
           assets.set(entry.src, null);
@@ -949,7 +952,7 @@
   function estimateArticleHeight(article, width, baseHeight) {
     if (!article) return baseHeight;
     const photoImgs = findTweetPhotoImages(article);
-    if (photoImgs.length < 2) return baseHeight;
+    if (!photoImgs.length) return baseHeight;
     const contentWidth = Math.max(200, width - 44);
     const stackedHeight = photoImgs.reduce((sum, img) => {
       const ratio = img.naturalWidth && img.naturalHeight ? img.naturalHeight / img.naturalWidth : 0.75;
@@ -991,14 +994,14 @@
     }
     const slots = [];
     for (const [scope, photoImgs] of groups) {
-      if (photoImgs.length < 2) continue;
+      if (!photoImgs.length) continue;
       const items = photoImgs.map(img => {
         const entry = img?.dataset?.xsAsset ? entryById.get(img.dataset.xsAsset) : null;
         const src = (entry?.src && resources.assets.get(entry.src)) || (img ? imageSource(img) : '');
         const decoded = src ? decodedPhotos.get(src) : null;
         return decoded ? { img, decoded } : null;
       }).filter(Boolean);
-      if (items.length < 2) continue;
+      if (!items.length) continue;
 
       let gallery = lowestCommonAncestor(items.map(i => i.img), scope);
       while (gallery && gallery !== scope && gallery.parentElement && gallery.parentElement !== scope) {
@@ -1025,10 +1028,13 @@
       stack.style.cssText = 'display:flex;flex-direction:column;gap:10px;width:100%;margin:0;padding:0;';
       for (const item of items) {
         const slotId = `slot-${slots.length}`;
-        const slotHeight = Math.max(40, Math.round(galleryWidth * (item.decoded.height / item.decoded.width)));
+        const targetW = items.length === 1 && item.decoded.width > 0 && item.decoded.width < 320
+          ? Math.min(galleryWidth, item.decoded.width)
+          : galleryWidth;
+        const slotHeight = Math.max(40, Math.round(targetW * (item.decoded.height / item.decoded.width)));
         const slotEl = doc.createElement('div');
         slotEl.dataset.xsPhotoSlot = slotId;
-        slotEl.style.cssText = `width:100%;height:${slotHeight}px;border-radius:12px;background:transparent;box-sizing:border-box;`;
+        slotEl.style.cssText = `width:${targetW}px;max-width:100%;height:${slotHeight}px;border-radius:12px;background:transparent;box-sizing:border-box;`;
         stack.append(slotEl);
         slots.push({ id: slotId, decoded: item.decoded, x: 0, y: 0, w: 0, h: 0 });
       }
@@ -1097,9 +1103,9 @@
     await Promise.all(multiPhotoSrcs.map(async dataUrl => {
       decodedPhotos.set(dataUrl, await decodePhotoSource(dataUrl));
     }));
-    // Re-check scale against true decoded full-aspect stacked height so tall portrait
+    // Re-check scale against true decoded full-aspect photo height so tall single or
     // multi-photo tweets never exceed canvas limits.
-    if (!forcedScale && multiPhotoEntries.length >= 2) {
+    if (!forcedScale && multiPhotoEntries.length >= 1) {
       const contentW = Math.max(200, width - articlePadding.left - articlePadding.right);
       const exactStackedH = multiPhotoEntries.reduce((sum, e) => {
         const d = decodedPhotos.get(resources.assets.get(e.src));
@@ -1138,6 +1144,8 @@
           if (entry.src) {
             node.removeAttribute('srcset');
             node.removeAttribute('crossorigin');
+            node.removeAttribute('width');
+            node.removeAttribute('height');
             node.loading = 'eager';
             node.src = await fittedImage(resources.assets.get(entry.src), entry, scale);
             if (entry.width && entry.height) {
@@ -1238,12 +1246,40 @@
         });
         // Strip any trailing logged-in UI inside <article> (sort bar, inline reply composer & user avatar).
         findPostTailNoiseNodes(clone).forEach(node => node.remove());
+        // Remove the entire header action toolbar (our buttons + Grok + More in any language)
+        // both via [data-xs-toolbar] AND by structural header-row sibling scan (covers snapshots
+        // and any wrapper nesting where Grok sits beside More in a sibling wrapper).
+        const cloneHeaderAuthor = findAuthorBlock(clone);
+        if (cloneHeaderAuthor) {
+          for (let hRow = cloneHeaderAuthor.parentElement, d = 0; hRow && hRow !== clone && d < 3; hRow = hRow.parentElement, d++) {
+            const kids = [...hRow.children];
+            if (kids.length < 2) continue;
+            const authorIdx = kids.findIndex(k => k === cloneHeaderAuthor || k.contains(cloneHeaderAuthor));
+            if (authorIdx === -1) continue;
+            let removedAny = false;
+            for (let i = authorIdx + 1; i < kids.length; i++) {
+              const sib = kids[i];
+              if (sib.querySelector('a[href*="/status/"], time, img, [data-engagement-action], [role="group"]')) continue;
+              if (sib.querySelector('button, [role="button"], [data-slot="xds-menu-trigger"], [data-testid="caret"]')) {
+                sib.remove();
+                removedAny = true;
+              }
+            }
+            if (removedAny) break;
+          }
+        }
+        clone.querySelectorAll('[data-xs-toolbar]').forEach(tb => {
+          if (!tb.querySelector('[data-anchor-to-hovered-child], [data-testid="User-Name"], [data-engagement-action], [role="group"]')) {
+            tb.remove();
+          } else {
+            delete tb.dataset.xsToolbar;
+          }
+        });
         clone.querySelectorAll('[data-xs-export], [data-xs-select], [data-testid="caret"], [data-testid="videoControls"], [data-testid="videoPlayerControls"], button[aria-label*="Grok"], [role="button"][aria-label*="Grok"]').forEach(node => node.remove());
         // Remove new x-web header menu triggers (More / Grok) without touching bottom engagement buttons.
         clone.querySelectorAll('button[data-slot="xds-menu-trigger"]').forEach(btn => {
           if (!btn.closest('[data-engagement-action], [role="group"]')) btn.remove();
         });
-        clone.querySelectorAll('[data-xs-toolbar]').forEach(node => delete node.dataset.xsToolbar);
         if (!settings.showMetrics) {
           const legacyGroup = clone.querySelector('[data-testid="reply"]')?.closest('[role="group"]');
           legacyGroup?.remove();
@@ -1283,10 +1319,54 @@
         doc.documentElement.style.cssText = `margin:0;padding:0;height:auto;overflow:visible;background:${background};`;
         doc.body.style.cssText = `margin:0;padding:0;height:auto;overflow:visible;background:${background};`;
         const style = doc.createElement('style');
-        style.textContent = '[data-xs-stage] * {animation:none!important;transition:none!important;caret-color:transparent!important;} [data-xs-stage] [data-xs-photo-gallery]::before, [data-xs-stage] [data-xs-photo-gallery]::after {display:none!important;content:none!important;} [data-xs-stage] .x-engagement-pill::before {background:transparent!important;} [data-xs-stage] .x-engagement-pill, [data-xs-stage] .x-engagement-pill > span, [data-xs-stage] .x-animated-count-visual {overflow:visible!important;line-height:1.35!important;} [data-xs-stage] [data-anchor-to-hovered-child] .truncate, [data-xs-stage] [data-anchor-to-hovered-child] .line-clamp-1 {overflow:visible!important;-webkit-line-clamp:unset!important;line-height:1.35!important;} [data-xs-stage] [data-testid="tweetPhoto"], [data-xs-stage] [data-testid="card.wrapper"], [data-xs-stage] [data-testid="quoteTweet"] {max-width:100%!important;overflow:hidden!important;} [data-xs-stage] [role="group"] {max-width:100%!important;box-sizing:border-box!important;}';
+        style.textContent = '[data-xs-stage] * {animation:none!important;transition:none!important;caret-color:transparent!important;} [data-xs-stage] [data-xs-photo-gallery]::before, [data-xs-stage] [data-xs-photo-gallery]::after {display:none!important;content:none!important;} [data-xs-stage] .x-engagement-pill::before {background:transparent!important;} [data-xs-stage] .x-engagement-pill, [data-xs-stage] .x-engagement-pill > span, [data-xs-stage] .x-animated-count-visual {overflow:visible!important;line-height:1.35!important;} [data-xs-stage] [class*="line-clamp-"] {overflow:visible!important;-webkit-line-clamp:unset!important;line-clamp:unset!important;max-height:none!important;height:auto!important;line-height:1.42!important;} [data-xs-stage] .truncate {overflow:visible!important;line-height:1.38!important;} [data-xs-stage] div[dir="auto"][lang], [data-xs-stage] [data-testid="tweetText"] {overflow:visible!important;max-height:none!important;height:auto!important;padding-bottom:3px!important;} [data-xs-stage] [data-testid="tweetPhoto"], [data-xs-stage] [data-testid="card.wrapper"], [data-xs-stage] [data-testid="quoteTweet"] {max-width:100%!important;overflow:hidden!important;} [data-xs-stage] [role="group"] {max-width:100%!important;box-sizing:border-box!important;}';
         doc.head.append(style);
+        // Unclamp any -webkit-box / line-clamp / overflow-hidden pure-text wrappers (especially quoted tweets)
+        // so html2canvas never slices the bottom half of CJK characters or truncates quoted lines.
+        const view = doc.defaultView;
+        if (view) {
+          for (const el of clone.querySelectorAll('*')) {
+            const st = view.getComputedStyle(el);
+            const clamped = (st.webkitLineClamp && st.webkitLineClamp !== 'none') || st.display === '-webkit-box';
+            if (clamped) {
+              el.style.setProperty('display', el.tagName === 'SPAN' ? 'inline-block' : 'block', 'important');
+              el.style.setProperty('overflow', 'visible', 'important');
+              el.style.setProperty('-webkit-line-clamp', 'unset', 'important');
+              el.style.setProperty('max-height', 'none', 'important');
+              el.style.setProperty('height', 'auto', 'important');
+              el.style.setProperty('padding-bottom', '3px', 'important');
+            }
+          }
+          for (const txt of clone.querySelectorAll('div[dir="auto"][lang], [data-testid="tweetText"]')) {
+            for (let p = txt.parentElement, depth = 0; p && p !== clone && depth < 3; p = p.parentElement, depth++) {
+              if (p.querySelector('img, video, canvas, [data-xs-photo-gallery]')) break;
+              const pst = view.getComputedStyle(p);
+              if (pst.overflow === 'hidden' || pst.overflowY === 'hidden' || (pst.maxHeight && pst.maxHeight !== 'none')) {
+                p.style.setProperty('overflow', 'visible', 'important');
+                p.style.setProperty('max-height', 'none', 'important');
+                p.style.setProperty('height', 'auto', 'important');
+                p.style.setProperty('padding-bottom', '3px', 'important');
+              }
+            }
+          }
+        }
         // Mount placeholder slots after stage layout is active so getBoundingClientRect is exact.
         photoSlots = buildMultiPhotoSlots(doc, clone, resources, decodedPhotos, width - articlePadding.left - articlePadding.right);
+        // Safety fallback: if any skipFit photo was not replaced by buildMultiPhotoSlots, hydrate it cleanly.
+        const entryMap = new Map(resources.entries.map(e => [e.id, e]));
+        for (const remImg of clone.querySelectorAll('img[data-xs-media-photo="1"]')) {
+          const ent = remImg.dataset.xsAsset ? entryMap.get(remImg.dataset.xsAsset) : null;
+          const dUrl = ent?.src ? resources.assets.get(ent.src) : null;
+          if (dUrl) {
+            remImg.removeAttribute('srcset');
+            remImg.removeAttribute('width');
+            remImg.removeAttribute('height');
+            remImg.src = dUrl;
+            remImg.style.setProperty('width', '100%', 'important');
+            remImg.style.setProperty('height', 'auto', 'important');
+            remImg.style.setProperty('object-fit', 'contain', 'important');
+          }
+        }
         await Promise.all([...clone.querySelectorAll('img')]
           .filter(img => imageSource(img) && img.getClientRects().length && doc.defaultView.getComputedStyle(img).visibility !== 'hidden')
           .map(img => img.decode().catch(() => {})));
