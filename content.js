@@ -145,21 +145,23 @@
     return url;
   }
 
-  function hasNonPhotoContent(container, groupImgs) {
-    if (container.querySelector('[data-testid="tweetText"], div[dir="auto"][lang], [data-testid="User-Name"], [data-anchor-to-hovered-child], [data-post-avatar], [data-engagement-action], [role="group"], time, [data-testid="quoteTweet"], video, [data-xs-video]')) {
-      return true;
+  function hasNonPhotoContent(container, groupImgs, innerGallery = null) {
+    const isOutside = el => !innerGallery || (el !== innerGallery && !innerGallery.contains(el));
+    const nonPhotoSelector = '[data-testid="tweetText"], div[dir="auto"][lang], [data-testid="User-Name"], [data-anchor-to-hovered-child], [data-post-avatar], [data-engagement-action], [role="group"], time, [data-testid="quoteTweet"], video, [data-xs-video]';
+    for (const el of container.querySelectorAll(nonPhotoSelector)) {
+      if (isOutside(el)) return true;
     }
     // Stop before swallowing the tweet's timestamp/status link or nested quote cards,
-    // without falsely matching photo overlay tooltip buttons (Grok Edit / ALT / Expand).
+    // without letting overlay badges/links/Grok buttons inside innerGallery trap climbing.
     for (const a of container.querySelectorAll('a[href*="/status/"]')) {
-      if (!isSubStatusHref(a.href)) return true;
+      if (isOutside(a) && !isSubStatusHref(a.href)) return true;
     }
     for (const el of container.querySelectorAll('[data-href]')) {
-      if (parsePostUrl(el.getAttribute('data-href'))) return true;
+      if (isOutside(el) && parsePostUrl(el.getAttribute('data-href'))) return true;
     }
     const imgSet = new Set(groupImgs);
     for (const img of container.querySelectorAll('img')) {
-      if (!imgSet.has(img)) return true;
+      if (isOutside(img) && !imgSet.has(img)) return true;
     }
     // Stop before swallowing any visible tweet text or timestamp text outside photo overlays / sr-only / ALT / Grok buttons.
     const walker = (container.ownerDocument || document).createTreeWalker(container, NodeFilter.SHOW_TEXT);
@@ -168,7 +170,7 @@
       const txt = textNode.nodeValue?.trim();
       if (!txt) continue;
       const parent = textNode.parentElement;
-      if (!parent) continue;
+      if (!parent || !isOutside(parent)) continue;
       if (parent.closest('.sr-only, a[href*="/photo/"], button, [role="button"], [data-slot="xds-button"], [data-slot="xds-menu-trigger"]')) continue;
       if (/^(?:ALT|GIF|\+\d+|\d+\s*\/\s*\d+)$/i.test(txt)) continue;
       return true;
@@ -1028,77 +1030,86 @@
       let gallery = lowestCommonAncestor(items.map(i => i.img), scope);
       while (gallery && gallery !== scope && gallery.parentElement && gallery.parentElement !== scope) {
         const parent = gallery.parentElement;
-        if (hasNonPhotoContent(parent, photoImgs)) break;
+        if (hasNonPhotoContent(parent, photoImgs, gallery)) break;
         gallery = parent;
       }
       if (!gallery || gallery === scope) continue;
 
-      // Unlock enclosing x-web carousel / aspect-ratio / height:0+padding-bottom / absolute / negative-bleed wrappers
-      // between gallery and scope so tall vertical photo stacks expand cleanly without clipping or horizontal bleed.
       const view = doc.defaultView;
+      const unlockAncestor = (anc, forceHeight = false) => {
+        const st = view?.getComputedStyle(anc);
+        if (!st) return;
+        const padBottom = parseFloat(st.paddingBottom) || 0;
+        const compHeight = parseFloat(st.height) || 0;
+        const isPaddingRatioSpacer = padBottom > 20 && (
+          compHeight < 2 ||
+          Math.abs(compHeight - padBottom) <= 8 ||
+          Boolean(anc.style.paddingBottom)
+        );
+        const isAbsoluteBox = st.position === 'absolute' || st.position === 'fixed';
+        const hasAspectLock = Boolean(st.aspectRatio && st.aspectRatio !== 'auto');
+        const hasOverflowClip = ['auto', 'scroll'].includes(st.overflowX) ||
+          ['hidden', 'clip', 'auto', 'scroll'].includes(st.overflowY);
+        const hasMaxH = Boolean(st.maxHeight && st.maxHeight !== 'none');
+        const hasContain = Boolean(st.contain && st.contain !== 'none');
+        const isPureMediaWrap = !anc.querySelector('[data-anchor-to-hovered-child], [data-post-avatar], [data-testid="User-Name"], [data-engagement-action], [role="group"]');
+        const hasNegBleed = isPureMediaWrap && (parseFloat(st.marginLeft) < -2 || parseFloat(st.marginRight) < -2);
+        if (isPaddingRatioSpacer) {
+          anc.style.setProperty('height', 'auto', 'important');
+          anc.style.setProperty('padding-bottom', '0', 'important');
+          anc.style.setProperty('max-height', 'none', 'important');
+          anc.style.setProperty('overflow', 'visible', 'important');
+        }
+        if (isAbsoluteBox) {
+          anc.style.setProperty('position', 'relative', 'important');
+          anc.style.setProperty('inset', 'auto', 'important');
+          anc.style.setProperty('top', 'auto', 'important');
+          anc.style.setProperty('right', 'auto', 'important');
+          anc.style.setProperty('bottom', 'auto', 'important');
+          anc.style.setProperty('left', 'auto', 'important');
+          anc.style.setProperty('width', '100%', 'important');
+          anc.style.setProperty('height', 'auto', 'important');
+          anc.style.setProperty('max-height', 'none', 'important');
+          anc.style.setProperty('overflow', 'visible', 'important');
+        }
+        if (hasNegBleed) {
+          anc.style.setProperty('margin-left', '0', 'important');
+          anc.style.setProperty('margin-right', '0', 'important');
+          anc.style.setProperty('padding-left', '0', 'important');
+          anc.style.setProperty('padding-right', '0', 'important');
+          anc.style.setProperty('width', '100%', 'important');
+          anc.style.setProperty('height', 'auto', 'important');
+        }
+        if (forceHeight || hasAspectLock || hasOverflowClip || hasMaxH || hasContain ||
+            (isPureMediaWrap && (anc.classList?.contains('h-full') || anc.classList?.contains('h-0')))) {
+          anc.style.setProperty('aspect-ratio', 'auto', 'important');
+          anc.style.setProperty('height', 'auto', 'important');
+          anc.style.setProperty('min-height', '0', 'important');
+          anc.style.setProperty('max-height', 'none', 'important');
+          anc.style.setProperty('flex-basis', 'auto', 'important');
+          anc.style.setProperty('contain', 'none', 'important');
+          if (anc !== scope) anc.style.setProperty('overflow', 'visible', 'important');
+          if (forceHeight && isPureMediaWrap && st.display.includes('grid')) {
+            anc.style.setProperty('display', 'block', 'important');
+          }
+        }
+      };
+
+      // Pre-pass: unlock known enclosing carousel/spacer/bleed wrappers before measuring gallery width.
       if (view) {
-        for (let anc = gallery.parentElement; anc && anc !== scope && anc !== clone; anc = anc.parentElement) {
-          const st = view.getComputedStyle(anc);
-          if (!st) continue;
-          const padBottom = parseFloat(st.paddingBottom) || 0;
-          const compHeight = parseFloat(st.height) || 0;
-          // Under Tailwind's border-box, `h-0` + `padding-bottom: 96%` reports computed height ~= paddingBottom.
-          const isPaddingRatioSpacer = padBottom > 20 && (
-            compHeight < 2 ||
-            Math.abs(compHeight - padBottom) <= 8 ||
-            Boolean(anc.style.paddingBottom)
-          );
-          const isAbsoluteBox = st.position === 'absolute';
-          const hasAspectLock = Boolean(st.aspectRatio && st.aspectRatio !== 'auto');
-          const hasOverflowScroll = st.overflowX === 'auto' || st.overflowX === 'scroll' || st.overflowY === 'hidden';
-          const hasMaxH = Boolean(st.maxHeight && st.maxHeight !== 'none');
-          const hasNegBleed = (parseFloat(st.marginLeft) < -2 || parseFloat(st.marginRight) < -2) &&
-            !anc.querySelector('[data-anchor-to-hovered-child], [data-post-avatar], [data-testid="User-Name"]');
-          if (isPaddingRatioSpacer) {
-            anc.style.setProperty('height', 'auto', 'important');
-            anc.style.setProperty('padding-bottom', '0', 'important');
-            anc.style.setProperty('max-height', 'none', 'important');
-            anc.style.setProperty('overflow', 'visible', 'important');
-          }
-          if (isAbsoluteBox) {
-            anc.style.setProperty('position', 'relative', 'important');
-            anc.style.setProperty('inset', 'auto', 'important');
-            anc.style.setProperty('top', 'auto', 'important');
-            anc.style.setProperty('right', 'auto', 'important');
-            anc.style.setProperty('bottom', 'auto', 'important');
-            anc.style.setProperty('left', 'auto', 'important');
-            anc.style.setProperty('width', '100%', 'important');
-            anc.style.setProperty('height', 'auto', 'important');
-            anc.style.setProperty('max-height', 'none', 'important');
-            anc.style.setProperty('overflow', 'visible', 'important');
-          }
-          if (hasNegBleed) {
-            anc.style.setProperty('margin-left', '0', 'important');
-            anc.style.setProperty('margin-right', '0', 'important');
-            anc.style.setProperty('padding-left', '0', 'important');
-            anc.style.setProperty('padding-right', '0', 'important');
-            anc.style.setProperty('width', '100%', 'important');
-            anc.style.setProperty('height', 'auto', 'important');
-          }
-          if (hasAspectLock || hasOverflowScroll || hasMaxH) {
-            anc.style.setProperty('aspect-ratio', 'auto', 'important');
-            anc.style.setProperty('height', 'auto', 'important');
-            anc.style.setProperty('min-height', '0', 'important');
-            anc.style.setProperty('max-height', 'none', 'important');
-            anc.style.setProperty('overflow', 'visible', 'important');
-          }
-          // Release fixed `h-full` / `h-0` on pure media wrappers so children dictate vertical height.
-          if (!anc.querySelector('[data-anchor-to-hovered-child], [data-post-avatar], [data-testid="User-Name"], [data-engagement-action], [role="group"]')) {
-            if (anc.classList?.contains('h-full') || anc.classList?.contains('h-0')) {
-              anc.style.setProperty('height', 'auto', 'important');
-            }
-          }
+        for (let anc = gallery.parentElement; anc && anc !== clone; anc = anc.parentElement) {
+          unlockAncestor(anc, false);
         }
       }
 
       gallery.dataset.xsPhotoGallery = '';
       for (const [key, value] of Object.entries({
         position: 'relative',
+        inset: 'auto',
+        top: 'auto',
+        right: 'auto',
+        bottom: 'auto',
+        left: 'auto',
         display: 'block',
         width: '100%',
         'max-width': '100%',
@@ -1111,6 +1122,8 @@
         'padding-bottom': '0',
         'aspect-ratio': 'auto',
         overflow: 'visible',
+        contain: 'none',
+        'flex-basis': 'auto',
         'border-radius': '0',
         border: '0'
       })) {
@@ -1138,30 +1151,84 @@
       const stack = doc.createElement('div');
       stack.dataset.xsPhotoStack = '';
       stack.style.cssText = 'display:flex;flex-direction:column;gap:10px;width:100%;margin:0;padding:0;';
+      let expectedStackH = 0;
       for (const item of items) {
         const slotId = `slot-${slots.length}`;
         const targetW = items.length === 1 && item.decoded.width > 0 && item.decoded.width < 320
           ? Math.min(galleryWidth, item.decoded.width)
           : galleryWidth;
         const slotHeight = Math.max(40, Math.round(targetW * (item.decoded.height / item.decoded.width)));
+        expectedStackH += slotHeight + (stack.childElementCount ? 10 : 0);
         const slotEl = doc.createElement('div');
         slotEl.dataset.xsPhotoSlot = slotId;
-        slotEl.style.cssText = `width:${targetW}px;max-width:100%;height:${slotHeight}px;border-radius:12px;background:transparent;box-sizing:border-box;`;
+        slotEl.style.cssText = `width:${targetW}px;max-width:100%;height:${slotHeight}px;flex:0 0 auto;border-radius:12px;background:transparent;box-sizing:border-box;`;
         stack.append(slotEl);
         slots.push({ id: slotId, decoded: item.decoded, x: 0, y: 0, w: 0, h: 0 });
       }
       gallery.replaceChildren(stack);
+
+      // Runtime self-verification: if ANY ancestor between gallery and clone still constrains height
+      // (fixed px height, flex-basis, grid-template-rows, overflow-clip, contain, absolute, etc.), force-expand it.
+      if (view) {
+        for (let anc = gallery; anc && anc !== clone; anc = anc.parentElement) {
+          if (anc.getBoundingClientRect().height < expectedStackH - 2) {
+            unlockAncestor(anc, true);
+          }
+        }
+      }
     }
     if (slots.length) {
-      const cloneRect = clone.getBoundingClientRect();
+      // Aspect-ratio integrity check: if CSS squeezed a slot narrower than targetW, adjust its height to match.
       for (const slot of slots) {
         const el = clone.querySelector(`[data-xs-photo-slot="${slot.id}"]`);
         if (!el) continue;
         const rect = el.getBoundingClientRect();
-        slot.x = rect.left - cloneRect.left;
-        slot.y = rect.top - cloneRect.top;
-        slot.w = rect.width;
-        slot.h = rect.height;
+        if (rect.width > 0 && slot.decoded.width > 0 && slot.decoded.height > 0) {
+          const idealH = Math.max(40, Math.round(rect.width * (slot.decoded.height / slot.decoded.width)));
+          if (Math.abs(rect.height - idealH) > 2) {
+            el.style.setProperty('height', `${idealH}px`, 'important');
+          }
+        }
+      }
+      const measureSlots = () => {
+        const cloneRect = clone.getBoundingClientRect();
+        let maxBottom = 0;
+        for (const slot of slots) {
+          const el = clone.querySelector(`[data-xs-photo-slot="${slot.id}"]`);
+          if (!el) continue;
+          const rect = el.getBoundingClientRect();
+          slot.x = rect.left - cloneRect.left;
+          slot.y = rect.top - cloneRect.top;
+          slot.w = rect.width;
+          slot.h = rect.height;
+          maxBottom = Math.max(maxBottom, slot.y + slot.h);
+        }
+        return { cloneH: cloneRect.height, maxBottom };
+      };
+      let metrics = measureSlots();
+      if (metrics.cloneH < metrics.maxBottom + 12) {
+        // Nuclear safety net: relax every ancestor of every slot up to clone so clone height can never clip any photo.
+        for (const slot of slots) {
+          const el = clone.querySelector(`[data-xs-photo-slot="${slot.id}"]`);
+          for (let anc = el?.parentElement; anc && anc !== clone; anc = anc.parentElement) {
+            anc.style.setProperty('position', 'relative', 'important');
+            anc.style.setProperty('inset', 'auto', 'important');
+            anc.style.setProperty('height', 'auto', 'important');
+            anc.style.setProperty('max-height', 'none', 'important');
+            anc.style.setProperty('aspect-ratio', 'auto', 'important');
+            anc.style.setProperty('overflow', 'visible', 'important');
+            anc.style.setProperty('contain', 'none', 'important');
+            anc.style.setProperty('flex-basis', 'auto', 'important');
+            if (parseFloat(doc.defaultView?.getComputedStyle(anc)?.paddingBottom || '0') > 20) {
+              anc.style.setProperty('padding-bottom', '0', 'important');
+            }
+          }
+        }
+        metrics = measureSlots();
+        if (metrics.cloneH < metrics.maxBottom + 20) {
+          clone.style.setProperty('min-height', `${Math.ceil(metrics.maxBottom + 24)}px`, 'important');
+          measureSlots();
+        }
       }
     }
     return slots;
@@ -1397,6 +1464,8 @@
         clone.style.setProperty('width', `${width}px`, 'important');
         clone.style.setProperty('max-width', `${width}px`, 'important');
         clone.style.setProperty('height', 'auto', 'important');
+        clone.style.setProperty('max-height', 'none', 'important');
+        clone.style.setProperty('contain', 'none', 'important');
         clone.style.setProperty('margin', '0', 'important');
         clone.style.setProperty('padding-top', `${articlePadding.top}px`, 'important');
         clone.style.setProperty('padding-right', `${articlePadding.right}px`, 'important');
